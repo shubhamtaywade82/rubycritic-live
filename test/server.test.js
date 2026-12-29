@@ -80,8 +80,16 @@ test('API serves status, report, gate, SARIF and rendered workbench', async (t) 
   const status = await server.app.inject({ method: 'GET', url: '/api/status' });
   assert.equal(status.statusCode, 200);
   assert.equal(status.json().hasReport, true);
+  assert.equal(status.json().hasBaseline, false);
   assert.equal(status.json().projectRoot, fixture.projectRoot);
   assert.equal(status.json().running, false);
+  assert.equal(status.headers['x-content-type-options'], 'nosniff');
+  assert.equal(status.headers['x-frame-options'], 'DENY');
+  assert.equal(status.headers['referrer-policy'], 'no-referrer');
+
+  const health = await server.app.inject({ method: 'GET', url: '/healthz' });
+  assert.equal(health.statusCode, 200);
+  assert.deepEqual(health.json(), { ok: true, hasReport: true, running: false, aiRunning: false });
 
   const report = await server.app.inject({ method: 'GET', url: '/api/report' });
   assert.equal(report.statusCode, 200);
@@ -183,6 +191,55 @@ test('AI review cancel aborts the active run and returns partial results', async
   assert.equal(after.json().aiRunning, false);
 });
 
+test('baseline endpoints persist a baseline and ratchet the gate and SARIF', async (t) => {
+  const fixture = makeFixture();
+  const server = await createServer(baseOptions(fixture));
+  t.after(async () => {
+    await server.close();
+    fs.rmSync(fixture.tmp, { recursive: true, force: true });
+  });
+
+  const missing = await server.app.inject({ method: 'GET', url: '/api/baseline' });
+  assert.equal(missing.statusCode, 404);
+  const noBaselineGate = await server.app.inject({ method: 'GET', url: '/api/gate' });
+  assert.equal(noBaselineGate.json().pass, false);
+  assert.equal(noBaselineGate.json().baseline.active, false);
+
+  const saved = await server.app.inject({ method: 'POST', url: '/api/baseline' });
+  assert.equal(saved.statusCode, 200);
+  assert.equal(saved.json().ok, true);
+  assert.equal(saved.json().baseline.totalSmells, 3);
+  assert.equal(saved.json().baseline.fingerprintCount, 3);
+
+  const status = await server.app.inject({ method: 'GET', url: '/api/status' });
+  assert.equal(status.json().hasBaseline, true);
+
+  const fetched = await server.app.inject({ method: 'GET', url: '/api/baseline' });
+  assert.equal(fetched.statusCode, 200);
+  assert.equal(fetched.json().score, 58.7);
+  assert.equal(fetched.json().totalSmells, 3);
+
+  const ratcheted = await server.app.inject({ method: 'GET', url: '/api/gate' });
+  assert.equal(ratcheted.json().pass, true);
+  assert.equal(ratcheted.json().baseline.active, true);
+  assert.equal(ratcheted.json().baseline.newSmellCount, 0);
+
+  const absolute = await server.app.inject({ method: 'GET', url: '/api/gate?useBaseline=0' });
+  assert.equal(absolute.json().pass, false);
+  assert.equal(absolute.json().baseline.active, false);
+
+  const annotated = await server.app.inject({ method: 'GET', url: '/api/sarif' });
+  assert.equal(annotated.json().runs[0].properties.baselineActive, true);
+  assert.ok(annotated.json().runs[0].results.every((r) => r.properties.baselined === true));
+  const newOnly = await server.app.inject({ method: 'GET', url: '/api/sarif?newOnly=1' });
+  assert.equal(newOnly.json().runs[0].results.length, 0);
+
+  const removed = await server.app.inject({ method: 'DELETE', url: '/api/baseline' });
+  assert.deepEqual(removed.json(), { removed: true });
+  const afterRemove = await server.app.inject({ method: 'GET', url: '/api/status' });
+  assert.equal(afterRemove.json().hasBaseline, false);
+});
+
 test('API returns 404 for report-backed endpoints when no report exists', async (t) => {
   const fixture = makeFixture();
   const server = await createServer(baseOptions(fixture, { initialReport: null }));
@@ -195,6 +252,8 @@ test('API returns 404 for report-backed endpoints when no report exists', async 
     const res = await server.app.inject({ method: 'GET', url });
     assert.equal(res.statusCode, 404, url);
   }
+  const noBaseline = await server.app.inject({ method: 'POST', url: '/api/baseline' });
+  assert.equal(noBaseline.statusCode, 404);
   const ai = await server.app.inject({ method: 'POST', url: '/api/ai-review' });
   assert.equal(ai.statusCode, 404);
   const status = await server.app.inject({ method: 'GET', url: '/api/status' });

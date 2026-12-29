@@ -48,15 +48,24 @@ Copy `.env.example` to `.env` and adjust. Loaded automatically when present.
 - `QUALITY_GATE_MIN_SCORE` — minimum project score (default 70)
 - `QUALITY_GATE_MAX_SMELLS` — maximum total smells (default 500)
 - `QUALITY_GATE_MAX_COMPLEXITY` — maximum per-file complexity (default 50)
+- `BASELINE_PATH` — baseline snapshot path (default `<REPORTS_BASE>/baseline.json`)
 
 ## API
 
-- `GET /api/status` — run state, report presence, project root
+- `GET /healthz` — liveness/readiness probe (`ok`, report and run flags)
+- `GET /api/status` — run state, report/baseline presence, project root
 - `GET /api/report` — raw RubyCritic JSON report
 - `POST /api/run` — trigger a fresh RubyCritic run
 - `GET /api/gate` — evaluate the quality gate; override thresholds per request with
-  `?minScore=70&maxSmells=500&maxComplexity=50`
-- `GET /api/sarif` — export the report as SARIF 2.1.0 (append `?download=1` for a file attachment)
+  `?minScore=70&maxSmells=500&maxComplexity=50`. When a baseline exists the gate
+  ratchets: pre-existing debt is accepted and only regressions fail. Pass
+  `?useBaseline=0` for the absolute gate.
+- `GET /api/baseline` — read the saved baseline summary (404 if none)
+- `POST /api/baseline` — snapshot the current report's fingerprints, score and
+  per-file complexity as the baseline
+- `DELETE /api/baseline` — remove the baseline snapshot
+- `GET /api/sarif` — export the report as SARIF 2.1.0 (append `?download=1` for a
+  file attachment, `?newOnly=1` to exclude baseline findings)
 - `POST /api/ai-review?limit=N` — generate an AI fix plan for the top `N` hotspots
 - `POST /api/ai-review/file?path=app/...` — generate an AI fix plan for a single file
 - `POST /api/ai-review/cancel` — cancel the running AI review (partial results are returned)
@@ -74,3 +83,8 @@ npm test
 - Manual re-run: click "Run now" or `POST /api/run`.
 - WebSocket at `/ws` streams `{ type: 'report', report }` on every completed run and
   `{ type: 'ai-progress', ... }` while an AI review is running.
+- Responses include `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and
+  `Referrer-Policy: no-referrer`.
+- Baseline fingerprints are line-independent, so moving code does not create false
+  regressions; new smells, new high-complexity files, and score/complexity regressions
+  do.

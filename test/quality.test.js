@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_THRESHOLDS, buildGate, buildSarif, resolveThresholds } from '../server/quality.js';
+import { DEFAULT_THRESHOLDS, buildGate, buildSarif, resolveThresholds, smellFingerprint } from '../server/quality.js';
+import { buildBaseline, baselineFingerprintSet } from '../server/baseline.js';
 
 const report = {
   score: 58.7,
@@ -85,4 +86,79 @@ test('buildSarif handles reports without modules', () => {
   const sarif = buildSarif({ score: 0 });
   assert.equal(sarif.runs[0].results.length, 0);
   assert.equal(sarif.runs[0].tool.driver.rules.length, 0);
+});
+
+test('smellFingerprint is line-independent and sensitive to type, file, context and message', () => {
+  const base = { type: 'FeatureEnvy', context: 'Alpha#call', message: 'has feature envy', locations: [{ path: 'app/services/alpha.rb', line: 20 }] };
+  const moved = { ...base, locations: [{ path: './app/services/alpha.rb', line: 99 }] };
+  assert.equal(smellFingerprint(base), smellFingerprint(moved));
+  assert.equal(smellFingerprint(base), smellFingerprint({ ...base }, 'app/services/alpha.rb'));
+  assert.notEqual(smellFingerprint(base), smellFingerprint({ ...base, message: 'other' }));
+  assert.notEqual(smellFingerprint(base), smellFingerprint({ ...base, type: 'UtilityFunction' }));
+});
+
+test('buildGate ratchets against a baseline: accepts existing debt and fails on regressions', () => {
+  const thresholds = { minScore: 70, maxSmells: 1, maxComplexity: 50 };
+  const baseline = buildBaseline(report, { createdAt: '2026-01-01T00:00:00.000Z' });
+  const same = buildGate(report, thresholds, { baseline });
+  assert.equal(same.pass, true);
+  assert.equal(same.status, 'pass');
+  assert.equal(same.baseline.active, true);
+  assert.equal(same.baseline.newSmellCount, 0);
+  assert.equal(same.baseline.resolvedSmellCount, 0);
+  assert.equal(same.absolute.pass, false);
+
+  const regressed = {
+    ...report,
+    score: 50,
+    analysed_modules: [
+      {
+        ...report.analysed_modules[0],
+        complexity: 95,
+        smells: [
+          ...report.analysed_modules[0].smells,
+          { type: 'DuplicateMethodCall', context: 'Alpha#call', message: 'calls x twice', locations: [{ path: 'app/services/alpha.rb', line: 30 }] },
+        ],
+      },
+      {
+        ...report.analysed_modules[1],
+        complexity: 60,
+      },
+    ],
+  };
+  const gate = buildGate(regressed, thresholds, { baseline });
+  assert.equal(gate.pass, false);
+  assert.deepEqual(gate.violations.map((v) => v.id), ['score-regression', 'new-smells', 'complexity-regression', 'new-complexity-files']);
+  assert.equal(gate.baseline.newSmellCount, 1);
+  assert.equal(gate.baseline.newComplexityFileCount, 1);
+  assert.equal(gate.baseline.createdAt, '2026-01-01T00:00:00.000Z');
+
+  const improved = {
+    ...report,
+    score: 90,
+    analysed_modules: [{ ...report.analysed_modules[0], complexity: 20, smells: [] }, report.analysed_modules[1]],
+  };
+  const pass = buildGate(improved, thresholds, { baseline });
+  assert.equal(pass.pass, true);
+  assert.equal(pass.baseline.resolvedSmellCount, 2);
+});
+
+test('buildSarif annotates and can exclude baseline findings', () => {
+  const baseline = buildBaseline(report);
+  const set = baselineFingerprintSet(baseline);
+  const annotated = buildSarif(report, { baselineFingerprints: set });
+  assert.equal(annotated.runs[0].properties.baselineActive, true);
+  assert.equal(annotated.runs[0].results.length, 2);
+  assert.ok(annotated.runs[0].results.every((r) => r.properties.baselined === true));
+
+  const filtered = buildSarif(report, { baselineFingerprints: set, excludeBaseline: true });
+  assert.equal(filtered.runs[0].results.length, 0);
+  assert.equal(filtered.runs[0].properties.baselineActive, true);
+
+  const partial = buildSarif(
+    { ...report, analysed_modules: [{ ...report.analysed_modules[0], smells: [...report.analysed_modules[0].smells, { type: 'NewSmell', context: 'Alpha#call', message: 'new', locations: [{ path: 'app/services/alpha.rb', line: 40 }] }] }] },
+    { baselineFingerprints: set, excludeBaseline: true },
+  );
+  assert.deepEqual(partial.runs[0].results.map((r) => r.ruleId), ['NewSmell']);
+  assert.equal(partial.runs[0].results[0].properties.baselined, false);
 });

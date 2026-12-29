@@ -11,6 +11,15 @@ import chokidar from 'chokidar';
 import { buildSeedData } from './seed.js';
 import { buildFixPrompt, resolveOpenCodeModel, runOpenCode } from './ai-review.js';
 import { buildGate, buildSarif, resolveThresholds } from './quality.js';
+import {
+  baselineFilePath,
+  baselineFingerprintSet,
+  baselineSummary,
+  buildBaseline,
+  readBaseline,
+  removeBaseline,
+  writeBaseline,
+} from './baseline.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -93,6 +102,7 @@ export async function createServer(options = {}) {
   const REPORTS_BASE = options.reportsBase || process.env.REPORTS_BASE || path.join(os.homedir(), '.rfe-live', 'reports');
   const REPORT_DIR = path.join(REPORTS_BASE, 'current');
   const REPORT_PATH = path.join(REPORT_DIR, 'report.json');
+  const BASELINE_PATH = options.baselinePath || process.env.BASELINE_PATH || baselineFilePath(REPORTS_BASE);
   const WORKBENCH_PATH = options.workbenchPath || path.join(__dirname, '..', 'workbench.html');
 
   const RUBY_BIN = options.rubyBin || process.env.RUBY_BIN || (existsSync(DEFAULT_RVM_RUBY) ? DEFAULT_RVM_RUBY : 'ruby');
@@ -119,6 +129,12 @@ export async function createServer(options = {}) {
     },
   });
   await app.register(fastifyWs);
+  app.addHook('onSend', async (req, reply, payload) => {
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('X-Frame-Options', 'DENY');
+    reply.header('Referrer-Policy', 'no-referrer');
+    return payload;
+  });
   mkdirSync(REPORT_DIR, { recursive: true });
 
   const clients = new Set();
@@ -226,10 +242,17 @@ export async function createServer(options = {}) {
     return true;
   }
 
+  function loadBaseline() {
+    return readBaseline(BASELINE_PATH);
+  }
+
+  app.get('/healthz', async () => ({ ok: true, hasReport: Boolean(lastReport), running, aiRunning }));
+
   app.get('/api/status', async () => ({
     running,
     aiRunning,
     hasReport: Boolean(lastReport),
+    hasBaseline: Boolean(loadBaseline()),
     generatedAt: lastGeneratedAt,
     projectRoot: PROJECT_ROOT,
   }));
@@ -242,15 +265,38 @@ export async function createServer(options = {}) {
 
   app.post('/api/run', async () => ({ started: runRubycritic(), running }));
 
+  app.get('/api/baseline', async (req, reply) => {
+    const baseline = loadBaseline();
+    if (!baseline) return reply.code(404).send({ error: 'no baseline saved' });
+    return { ...baselineSummary(baseline), path: BASELINE_PATH };
+  });
+
+  app.post('/api/baseline', async (req, reply) => {
+    if (!lastReport) return reply.code(404).send({ error: 'no report yet' });
+    const baseline = buildBaseline(lastReport, { createdAt: new Date().toISOString() });
+    writeBaseline(BASELINE_PATH, baseline);
+    return { ok: true, baseline: baselineSummary(baseline), path: BASELINE_PATH };
+  });
+
+  app.delete('/api/baseline', async () => ({ removed: removeBaseline(BASELINE_PATH) }));
+
   app.get('/api/gate', async (req, reply) => {
     if (!lastReport) return reply.code(404).send({ error: 'no report yet' });
     const thresholds = resolveThresholds(req.query || {}, process.env);
-    return buildGate(lastReport, thresholds);
+    const useBaseline = req.query?.useBaseline !== '0' && req.query?.useBaseline !== 'false';
+    const baseline = useBaseline ? loadBaseline() : null;
+    return buildGate(lastReport, thresholds, { baseline });
   });
 
   app.get('/api/sarif', async (req, reply) => {
     if (!lastReport) return reply.code(404).send({ error: 'no report yet' });
-    const sarif = buildSarif(lastReport, { toolVersion: options.toolVersion || '0.1.0' });
+    const baseline = loadBaseline();
+    const excludeBaseline = req.query?.newOnly === '1' || req.query?.excludeBaseline === '1';
+    const sarif = buildSarif(lastReport, {
+      toolVersion: options.toolVersion || '0.1.0',
+      ...(baseline ? { baselineFingerprints: baselineFingerprintSet(baseline) } : {}),
+      excludeBaseline,
+    });
     reply.type('application/sarif+json; charset=utf-8');
     if (req.query?.download === '1') {
       reply.header('Content-Disposition', 'attachment; filename="rubycritic-report.sarif"');

@@ -760,9 +760,10 @@ const state = {
   view:'overview',
   policy:Object.assign({}, DEFAULT_POLICY, (persistedPolicy && typeof persistedPolicy === 'object') ? persistedPolicy : {}),
   suppressed:new Set(),
-  files:{ q:'', rating:'all', chip:'all', sortKey:'score', sortDir:'asc', selected:new Set(), saved:(Array.isArray(persistedSaved) ? persistedSaved.filter(v => v && typeof v === 'object' && v.name) : []) },
-  smells:{ q:'', cat:'all', sev:'all', showSup:false },
-  complexity:{ sort:'flog', expanded:new Set() },
+  files:{ q:'', rating:'all', chip:'all', sortKey:'score', sortDir:'asc', limit:80, selected:new Set(), saved:(Array.isArray(persistedSaved) ? persistedSaved.filter(v => v && typeof v === 'object' && v.name) : []) },
+  smells:{ q:'', cat:'all', sev:'all', showSup:false, limit:80 },
+  complexity:{ sort:'flog', expanded:new Set(), limit:80 },
+  gate:{ limit:100 },
   churn:{ metric:'flog' },
   drawer:{ path:null, tab:'findings', highlight:null },
   queue:load('queue') || null,
@@ -947,7 +948,7 @@ function buildChrome(){
   $('#exportBtn').addEventListener('click', () => openExportModal('sarif'));
   $('#gatePill').addEventListener('click', () => switchView('gate'));
   $('#provPill').addEventListener('click', e => { e.stopPropagation(); toggleProvPop(); });
-  $('#globalSearch').addEventListener('input', e => { state.files.q = e.target.value; if (state.view !== 'files') switchView('files'); else renderView('files'); const fi = $('#fileSearch'); if (fi && fi.value !== e.target.value) fi.value = e.target.value; });
+  $('#globalSearch').addEventListener('input', debounce(e => { state.files.q = e.target.value; state.files.limit = 80; if (state.view !== 'files') switchView('files'); else renderFileBody(); const fi = $('#fileSearch'); if (fi && fi.value !== e.target.value) fi.value = e.target.value; }, 120));
   document.addEventListener('click', e => { if (state.provOpen && !e.target.closest('#provPop') && !e.target.closest('#provPill')) closeProvPop(); });
   updateTopbar();
 }
@@ -1026,7 +1027,7 @@ function renderOverview(root){
   const dist = ['A','B','C','D','E','F'].map(r => ({ r, n:FILES.filter(f => f.rating === r).length }));
   const highCount = ALL_SMELLS.filter(s => s.sev === 'high').length;
   const hotspots = [...FILES].sort((a, b) => riskOf(b) - riskOf(a)).slice(0, 6);
-  const cats = catCounts(); const maxCat = cats[0][1];
+  const cats = catCounts(); const maxCat = cats.length ? cats[0][1] : 1;
   const vHex = g.verdict === 'PASS' ? HEX.green : g.verdict === 'WARN' ? HEX.amber : HEX.ruby2;
   root.innerHTML = viewHead('Quality overview', gemLogo(15) + ' score ' + fmt1(CURRENT_SCORE) + ' \u00b7 rating ' + ratingOf(CURRENT_SCORE),
     'RubyCritic runs as an independent Ruby provider beside RFE\u2019s native Prism engine. One normalized report feeds the gate, the workbench, MCP tools and SARIF.') +
@@ -1101,16 +1102,16 @@ function smoothPath(pts){
   return d;
 }
 function drawTrend(box){
-  if (!box) return;
+  if (!box || !TREND.length) return;
   const W = 720, H = 250, L = 44, R = 16, T = 16, B = 34;
   const yMin = 40, yMax = 100;
-  const X = i => L + (W - L - R) * i / (TREND.length - 1);
-  const Y = v => T + (H - T - B) * (1 - (v - yMin) / (yMax - yMin));
+  const X = i => TREND.length === 1 ? L + (W - L - R) / 2 : L + (W - L - R) * i / (TREND.length - 1);
+  const Y = v => T + (H - T - B) * (1 - clampN(v, yMin, yMax) / (yMax - yMin) + yMin / (yMax - yMin));
   const pts = TREND.map((t, i) => [X(i), Y(t.score)]);
   const line = smoothPath(pts);
-  const area = line + ' L ' + X(TREND.length - 1) + ' ' + (H - B) + ' L ' + X(0) + ' ' + (H - B) + ' Z';
+  const area = TREND.length === 1 ? '' : line + ' L ' + X(TREND.length - 1) + ' ' + (H - B) + ' L ' + X(0) + ' ' + (H - B) + ' Z';
   const thrY = Y(clampN(state.policy.minScore, yMin, yMax));
-  const bi = TREND.findIndex(t => t.baseline);
+  const bi = Math.max(0, TREND.findIndex(t => t.baseline));
   let grid = '';
   for (let v = 40; v <= 100; v += 15){ grid += '<line x1="' + L + '" y1="' + Y(v) + '" x2="' + (W - R) + '" y2="' + Y(v) + '" stroke="#3d1a28" stroke-width="1" stroke-dasharray="3 5"/><text x="' + (L - 8) + '" y="' + (Y(v) + 3) + '" fill="#997181" font-size="9.5" text-anchor="end" font-family="JetBrains Mono">' + v + '</text>'; }
   const xlabels = TREND.map((t, i) => i % 2 === 0 || i === TREND.length - 1 ? '<text x="' + X(i) + '" y="' + (H - 12) + '" fill="#997181" font-size="9" text-anchor="middle" font-family="JetBrains Mono">' + t.date + '</text>' : '').join('');
@@ -1132,7 +1133,7 @@ function drawTrend(box){
   if (!svg || !hit || !guide) return;
   hit.addEventListener('mousemove', e => {
     const rect = svg.getBoundingClientRect(); const sx = (e.clientX - rect.left) * (W / rect.width);
-    const i = clampN(Math.round((sx - L) / ((W - L - R) / (TREND.length - 1))), 0, TREND.length - 1);
+    const i = TREND.length === 1 ? 0 : clampN(Math.round((sx - L) / ((W - L - R) / (TREND.length - 1))), 0, TREND.length - 1);
     const t = TREND[i];
     guide.style.display = ''; $('#tgLine').setAttribute('x1', X(i)); $('#tgLine').setAttribute('x2', X(i));
     $('#tgDot').setAttribute('cx', X(i)); $('#tgDot').setAttribute('cy', Y(t.score));
@@ -1144,21 +1145,28 @@ function drawScatter(box){
   if (!box) return;
   const metric = state.churn.metric;
   const W = 760, H = 430, L = 52, R = 20, T = 22, B = 42;
-  const xMax = 26, yMax = metric === 'flog' ? 100 : 24;
+  const maxChurn = Math.max(20, ...FILES.map(f => f.churn || 0));
+  const maxMetric = Math.max(metric === 'flog' ? 80 : 20, ...FILES.map(f => (metric === 'flog' ? f.flog : f.cyc) || 0));
+  const xMax = Math.ceil((maxChurn * 1.1) / 5) * 5;
+  const yBase = metric === 'flog' ? 20 : 6;
+  const yMax = Math.ceil((maxMetric * 1.1) / yBase) * yBase;
   const thrY = metric === 'flog' ? state.policy.maxFlog : 10;
   const thrX = 10;
-  const X = v => L + (W - L - R) * v / xMax;
+  const X = v => L + (W - L - R) * clampN(v, 0, xMax) / xMax;
   const Y = v => T + (H - T - B) * (1 - clampN(v, 0, yMax) / yMax);
   let grid = '';
-  for (let v = 0; v <= xMax; v += 5){ grid += '<line x1="' + X(v) + '" y1="' + T + '" x2="' + X(v) + '" y2="' + (H - B) + '" stroke="#3d1a28" stroke-width="1" stroke-dasharray="3 6"/><text x="' + X(v) + '" y="' + (H - 20) + '" fill="#997181" font-size="9.5" text-anchor="middle" font-family="JetBrains Mono">' + v + '</text>'; }
-  const yStep = metric === 'flog' ? 20 : 6;
+  const xStep = Math.max(5, Math.ceil(xMax / 6 / 5) * 5);
+  for (let v = 0; v <= xMax; v += xStep){ grid += '<line x1="' + X(v) + '" y1="' + T + '" x2="' + X(v) + '" y2="' + (H - B) + '" stroke="#3d1a28" stroke-width="1" stroke-dasharray="3 6"/><text x="' + X(v) + '" y="' + (H - 20) + '" fill="#997181" font-size="9.5" text-anchor="middle" font-family="JetBrains Mono">' + v + '</text>'; }
+  const yStep = Math.max(yBase, Math.ceil(yMax / 6 / yBase) * yBase);
   for (let v = 0; v <= yMax; v += yStep){ grid += '<line x1="' + L + '" y1="' + Y(v) + '" x2="' + (W - R) + '" y2="' + Y(v) + '" stroke="#3d1a28" stroke-width="1" stroke-dasharray="3 6"/><text x="' + (L - 8) + '" y="' + (Y(v) + 3) + '" fill="#997181" font-size="9.5" text-anchor="end" font-family="JetBrains Mono">' + v + '</text>'; }
   const sorted = [...FILES].sort((a, b) => b.smellCount - a.smellCount);
   const top3 = [...FILES].sort((a, b) => riskOf(b) - riskOf(a)).slice(0, 3).map(f => f.path);
+  const animateDots = sorted.length <= 80;
   const points = sorted.map((f, i) => {
     const yv = metric === 'flog' ? f.flog : f.cyc;
     const r = clampN(4 + f.smellCount * 0.85, 4, 13);
-    return '<circle class="pt" data-fid="' + esc(f.path) + '" cx="' + X(f.churn).toFixed(1) + '" cy="' + Y(yv).toFixed(1) + '" r="' + r + '" fill="' + RATING_COLORS[f.rating] + '" fill-opacity=".82" stroke="#150609" stroke-width="1.5" style="animation:rise .4s both;animation-delay:' + (i * 22) + 'ms"/>' +
+    const anim = animateDots ? ' style="animation:rise .4s both;animation-delay:' + (i * 22) + 'ms"' : '';
+    return '<circle class="pt" data-fid="' + esc(f.path) + '" cx="' + X(f.churn).toFixed(1) + '" cy="' + Y(yv).toFixed(1) + '" r="' + r + '" fill="' + RATING_COLORS[f.rating] + '" fill-opacity=".82" stroke="#150609" stroke-width="1.5"' + anim + '/>' +
       (top3.includes(f.path) ? '<text x="' + X(f.churn) + '" y="' + (Y(yv) - r - 6) + '" fill="#c7a4b0" font-size="9.5" text-anchor="middle" font-family="JetBrains Mono" pointer-events="none">' + baseName(f.path) + '</text>' : '');
   }).join('');
   box.innerHTML = '<svg viewBox="0 0 ' + W + ' ' + H + '" id="scatterSvg">' +
@@ -1198,7 +1206,7 @@ function renderSmells(root){
   const s = state.smells;
   const high = ALL_SMELLS.filter(x => x.sev === 'high').length, med = ALL_SMELLS.filter(x => x.sev === 'medium').length, low = ALL_SMELLS.filter(x => x.sev === 'low').length;
   const supCount = ALL_SMELLS.filter(x => state.suppressed.has(x.fp)).length;
-  const cats = catCounts(); const maxCat = cats[0][1];
+  const cats = catCounts(); const maxCat = cats.length ? cats[0][1] : 1;
   root.innerHTML = viewHead('Code smells', 'Reek ' + PROVIDER.reek + ' \u00b7 ' + ALL_SMELLS.length + ' findings',
     'Every smell is a first-class RFE violation candidate with a stable fingerprint. Suppress known findings into the baseline — the gate re-evaluates instantly, and every suppression is undoable.') +
   '<div class="grid"><div class="span8" style="min-width:0">' +
@@ -1218,26 +1226,42 @@ function renderSmells(root){
       '<div class="tip-card" style="margin-top:10px">Reek detects <b>how code smells</b>; RFE\u2019s Prism engine keeps measuring <b>cyclomatic shape</b>. Both survive normalization — neither replaces the other.</div></div>' +
   '</div></div></div>';
   renderSmellList();
-  $('#smellSearch').addEventListener('input', e => { state.smells.q = e.target.value; renderSmellList(); });
-  $('#smellCat').addEventListener('change', e => { state.smells.cat = e.target.value; renderSmellList(); });
-  $$('[data-sev]', root).forEach(b => b.addEventListener('click', () => { state.smells.sev = b.dataset.sev; renderView('smells'); }));
-  $('#smellShowSup').addEventListener('click', () => { state.smells.showSup = !state.smells.showSup; renderView('smells'); });
-  $$('.cat-row', root).forEach(el => el.addEventListener('click', () => { state.smells.cat = state.smells.cat === el.dataset.cat ? 'all' : el.dataset.cat; renderView('smells'); }));
+  $('#smellSearch').addEventListener('input', debounce(e => { state.smells.q = e.target.value; state.smells.limit = 80; renderSmellList(); }, 120));
+  $('#smellCat').addEventListener('change', e => { state.smells.cat = e.target.value; state.smells.limit = 80; renderSmellList(); });
+  $$('[data-sev]', root).forEach(b => b.addEventListener('click', () => { state.smells.sev = b.dataset.sev; state.smells.limit = 80; renderView('smells'); }));
+  $('#smellShowSup').addEventListener('click', () => { state.smells.showSup = !state.smells.showSup; state.smells.limit = 80; renderView('smells'); });
+  $$('.cat-row', root).forEach(el => el.addEventListener('click', () => { state.smells.cat = state.smells.cat === el.dataset.cat ? 'all' : el.dataset.cat; state.smells.limit = 80; renderView('smells'); }));
+}
+function attachAutoLoad(btn, onMore){
+  if (!btn) return;
+  let fired = false;
+  const trigger = () => { if (fired) return; fired = true; onMore(); };
+  btn.addEventListener('click', trigger);
+  if (typeof IntersectionObserver !== 'undefined') {
+    const io = new IntersectionObserver(entries => {
+      if (entries.some(e => e.isIntersecting)) { io.disconnect(); trigger(); }
+    }, { rootMargin: '240px' });
+    io.observe(btn);
+  }
 }
 function renderSmellList(){
   const box = $('#smellList'); if (!box) return;
   const list = filteredSmells();
-  if (!list.length){ box.innerHTML = '<div class="empty-state">' + ic('check', 34) + '<b>No smells match these filters</b><p>Try widening severity or category — or enjoy the silence.</p><button class="btn btn-ghost btn-sm" id="smellClear">Clear filters</button></div>'; const c = $('#smellClear'); if (c) c.addEventListener('click', () => { state.smells = { q:'', cat:'all', sev:'all', showSup:false }; renderView('smells'); }); return; }
+  if (!list.length){ box.innerHTML = '<div class="empty-state">' + ic('check', 34) + '<b>No smells match these filters</b><p>Try widening severity or category — or enjoy the silence.</p><button class="btn btn-ghost btn-sm" id="smellClear">Clear filters</button></div>'; const c = $('#smellClear'); if (c) c.addEventListener('click', () => { state.smells = { q:'', cat:'all', sev:'all', showSup:false, limit:80 }; renderView('smells'); }); return; }
+  const limit = state.smells.limit || 80;
+  const slice = list.slice(0, limit);
   const groups = {};
-  list.forEach(x => { (groups[x.type] = groups[x.type] || []).push(x); });
+  slice.forEach(x => { (groups[x.type] = groups[x.type] || []).push(x); });
   const order = Object.keys(groups).sort((a, b) => groups[b].length - groups[a].length);
-  box.innerHTML = order.map(type => '<div class="smell-group"><div class="smell-group-h"><span style="color:' + SEV_COLORS[SMELL_TYPES[type].sev] + '">' + ic('bug', 15) + '</span>' + type + '<span class="cnt">' + groups[type].length + ' findings</span></div>' +
+  const more = list.length > slice.length ? '<div style="text-align:center;margin:14px 0"><button class="btn btn-ghost btn-sm" id="smellMore">Showing ' + slice.length + ' of ' + list.length + ' \u2014 Load more</button></div>' : '';
+  box.innerHTML = order.map(type => '<div class="smell-group"><div class="smell-group-h"><span style="color:' + SEV_COLORS[SMELL_TYPES[type].sev] + '">' + ic('bug', 15) + '</span>' + type + '<span class="cnt">' + groups[type].length + ' shown</span></div>' +
     groups[type].map(x => { const sup = state.suppressed.has(x.fp);
       return '<div class="smell-row' + (sup ? ' suppressed' : '') + '">' + sevDot(x.sev) +
         '<div class="smell-main"><div class="st">' + x.type + ' <span class="method-chip">#' + esc(x.method) + '</span>' + (sup ? '<span class="tag-sup">baselined</span>' : '') + '</div><div class="sm">' + esc(x.msg) + '</div>' + fileLink(x.path, x.line) + '</div>' +
         '<button class="icon-btn' + (sup ? ' active' : '') + '" data-sup-fp="' + x.fp + '" data-sup-label="' + esc(x.type + ' in ' + shortName(x.path)) + '" title="' + (sup ? 'Restore finding' : 'Suppress into baseline') + '">' + ic('bookmark', 14) + '</button></div>';
-    }).join('') + '</div>').join('');
+    }).join('') + '</div>').join('') + more;
   bindCommon(box);
+  attachAutoLoad($('#smellMore'), () => { state.smells.limit = limit + 80; renderSmellList(); });
 }
 
 /* ============================== DUPLICATION VIEW ============================== */
@@ -1268,6 +1292,9 @@ function renderDuplication(root){
 function renderComplexity(root){
   const sort = state.complexity.sort;
   const list = [...FILES].sort((a, b) => sort === 'flog' ? b.flog - a.flog : sort === 'cyc' ? b.cyc - a.cyc : a.path.localeCompare(b.path));
+  const limit = state.complexity.limit || 80;
+  const slice = list.slice(0, limit);
+  const more = list.length > slice.length ? '<div style="text-align:center;margin:14px 0"><button class="btn btn-ghost btn-sm" id="cxMore">Showing ' + slice.length + ' of ' + list.length + ' \u2014 Load more</button></div>' : '';
   root.innerHTML = viewHead('Complexity hotspots', 'Flog ' + PROVIDER.flog + ' \u00d7 Prism',
     'Two independent complexity metrics, deliberately kept separate: Flog scores assignments \u00d7 branches \u00d7 calls; Prism computes cyclomatic shape. A file can rank differently on each — that disagreement is signal, not noise.') +
   '<div class="filter-bar"><span style="font-size:11.5px;color:var(--faint);font-weight:600">SORT BY</span>' +
@@ -1275,7 +1302,7 @@ function renderComplexity(root){
     '<span class="ev-chip">Flog threshold <b>' + state.policy.maxFlog + '</b></span><span class="ev-chip">Prism threshold <b>10</b></span>' +
     '<span style="flex:1"></span><span style="font-size:11px;color:var(--faint)">click a row for method-level breakdown</span></div>' +
   '<div class="tscroll"><table><thead><tr><th style="width:34%">File</th><th>Rating</th><th style="text-align:right">Flog (max method)</th><th style="text-align:right">Prism cyclomatic</th><th style="text-align:right">Methods</th><th style="text-align:right">LOC</th><th style="text-align:right">Churn</th><th></th></tr></thead><tbody id="cxBody">' +
-    list.map(f => {
+    slice.map(f => {
       const expanded = state.complexity.expanded.has(f.path);
       const flogPct = clampN(f.flog / 100 * 100, 2, 100), cycPct = clampN(f.cyc / 24 * 100, 2, 100);
       const flogColor = f.flog > state.policy.maxFlog ? 'var(--ruby)' : f.flog > state.policy.maxFlog * 0.6 ? 'var(--amber)' : 'var(--green)';
@@ -1291,11 +1318,12 @@ function renderComplexity(root){
         rows += '<tr class="sub-row"><td colspan="8"><table class="method-table">' + ms.map(m => '<tr><td style="width:30%"><span class="method-chip">#' + esc(m.name) + '</span></td><td class="mono" style="color:var(--faint)">line ' + m.line + '</td><td class="num">' + fmt1(m.flog) + '</td><td><span class="mini-bar" style="width:130px"><i style="width:' + clampN(m.flog / 100 * 100, 2, 100) + '%;background:' + (m.flog > state.policy.maxFlog ? 'var(--ruby)' : 'var(--amber)') + '"></i></span></td><td>' + (m.flog > state.policy.maxFlog ? '<span class="gate-chip gc-new">over budget</span>' : '<span class="gate-chip gc-clear">within budget</span>') + '</td></tr>').join('') + '</table></td></tr>';
       }
       return rows;
-    }).join('') + '</tbody></table></div>' +
+    }).join('') + '</tbody></table></div>' + more +
   '<div class="grid" style="margin-top:16px"><div class="span6"><div class="note-card">' + ic('pulse', 13) + ' <b>Flog</b> (RubyCritic): total complexity of the worst method — assignments, branches and calls, weighted. It answers <i>\u201chow much is happening?\u201d</i></div></div>' +
   '<div class="span6"><div class="note-card">' + ic('zap', 13) + ' <b>Prism cyclomatic</b> (native RFE): independent path count through the AST. It answers <i>\u201chow many ways can this branch?\u201d</i> Keeping both lets the gate catch what either alone would miss.</div></div></div>';
-  $$('[data-csort]', root).forEach(b => b.addEventListener('click', () => { state.complexity.sort = b.dataset.csort; renderView('complexity'); }));
+  $$('[data-csort]', root).forEach(b => b.addEventListener('click', () => { state.complexity.sort = b.dataset.csort; state.complexity.limit = 80; renderView('complexity'); }));
   $$('[data-cx]', root).forEach(tr => tr.addEventListener('click', () => { const p = tr.dataset.cx; if (state.complexity.expanded.has(p)) state.complexity.expanded.delete(p); else state.complexity.expanded.add(p); renderView('complexity'); }));
+  attachAutoLoad($('#cxMore'), () => { state.complexity.limit = limit + 80; renderView('complexity'); });
 }
 
 /* ============================== CHURN VIEW ============================== */
@@ -1357,9 +1385,9 @@ function renderFiles(root){
     thSort('path', 'File') + thSort('rating', 'Rating') + thSort('score', 'Score') + thSort('flog', 'Flog') + thSort('cyc', 'Cyclomatic') + thSort('smells', 'Smells') + thSort('dup', 'Dup mass') + thSort('churn', 'Churn') + '<th>Gate</th>' +
   '</tr></thead><tbody id="fileBody"></tbody></table></div>';
   renderFileBody();
-  $('#fileSearch').addEventListener('input', e => { state.files.q = e.target.value; const gs = $('#globalSearch'); if (gs) gs.value = e.target.value; renderFileBody(); });
-  $('#fileRating').addEventListener('change', e => { state.files.rating = e.target.value; renderFileBody(); });
-  $$('[data-fchip]', root).forEach(b => b.addEventListener('click', () => { state.files.chip = b.dataset.fchip; $$('[data-fchip]', root).forEach(x => x.classList.toggle('on', x === b)); renderFileBody(); }));
+  $('#fileSearch').addEventListener('input', debounce(e => { state.files.q = e.target.value; state.files.limit = 80; const gs = $('#globalSearch'); if (gs) gs.value = e.target.value; renderFileBody(); }, 120));
+  $('#fileRating').addEventListener('change', e => { state.files.rating = e.target.value; state.files.limit = 80; renderFileBody(); });
+  $$('[data-fchip]', root).forEach(b => b.addEventListener('click', () => { state.files.chip = b.dataset.fchip; state.files.limit = 80; $$('[data-fchip]', root).forEach(x => x.classList.toggle('on', x === b)); renderFileBody(); }));
   $$('th.sortable', root).forEach(th => th.addEventListener('click', () => { const k = th.dataset.sort; if (state.files.sortKey === k) state.files.sortDir = state.files.sortDir === 'asc' ? 'desc' : 'asc'; else { state.files.sortKey = k; state.files.sortDir = k === 'path' ? 'asc' : (k === 'score' || k === 'rating' ? 'asc' : 'desc'); } renderView('files'); }));
   $('#selAll').addEventListener('change', e => { const list = filteredFiles(); if (e.target.checked) list.forEach(f => state.files.selected.add(f.path)); else list.forEach(f => state.files.selected.delete(f.path)); renderFileBody(); });
   $('#saveViewBtn').addEventListener('click', () => { $('#saveForm').classList.add('open'); $('#saveViewBtn').style.display = 'none'; $('#saveName').focus(); });
@@ -1389,9 +1417,22 @@ function renderFileBody(){
   const body = $('#fileBody'); if (!body) return;
   const list = filteredFiles();
   const cnt = $('#fileCount'); if (cnt) cnt.textContent = list.length + ' of ' + FILES.length + ' files';
+  const oldMore = $('#fileMoreWrap'); if (oldMore) oldMore.remove();
   if (!list.length){ body.innerHTML = '<tr><td colspan="10"><div class="empty-state">' + ic('search', 30) + '<b>No files match</b><p>Adjust the search or filters.</p></div></td></tr>'; renderBulkBar(); return; }
-  body.innerHTML = list.map(f => {
-    const fg = fileGate(f.path); const sel = state.files.selected.has(f.path);
+  // Precompute gate summary once per render instead of calling gateReport() inside every row (O(N) vs O(N^2)).
+  const g = gateReport();
+  const gateByPath = Object.create(null);
+  for (const v of g.all) {
+    if (!v.path) continue;
+    const entry = gateByPath[v.path] || (gateByPath[v.path] = { active: 0, isNew: false, total: 0 });
+    entry.total++;
+    if (!v.suppressed) { entry.active++; if (v.isNew) entry.isNew = true; }
+  }
+  const limit = state.files.limit || 80;
+  const slice = list.slice(0, limit);
+  body.innerHTML = slice.map(f => {
+    const fg = gateByPath[f.path] || { active: 0, isNew: false, total: 0 };
+    const sel = state.files.selected.has(f.path);
     const activeSm = activeSmellCount(f.path);
     const gateChip = fg.active > 0 ? '<span class="gate-chip ' + (fg.isNew ? 'gc-new' : 'gc-base') + '">' + fg.active + (fg.isNew ? ' new' : '') + '</span>' : (fg.total > 0 ? '<span class="gate-chip gc-base">baselined</span>' : '<span class="gate-chip gc-clear">clear</span>');
     return '<tr data-frow="' + esc(f.path) + '" class="' + (sel ? 'selected' : '') + '">' +
@@ -1401,6 +1442,17 @@ function renderFileBody(){
       '<td class="num">' + activeSm + (activeSm !== f.smellCount ? '<span style="color:var(--faint)">/' + f.smellCount + '</span>' : '') + '</td>' +
       '<td class="num">' + (dupMassOf(f.path) || '\u2014') + '</td><td class="num">' + f.churn + '</td><td>' + gateChip + '</td></tr>';
   }).join('');
+  if (list.length > slice.length) {
+    const tbl = body.closest('.tscroll');
+    if (tbl) {
+      const wrap = document.createElement('div');
+      wrap.id = 'fileMoreWrap';
+      wrap.style.cssText = 'text-align:center;margin:14px 0';
+      wrap.innerHTML = '<button class="btn btn-ghost btn-sm" id="fileMore">Showing ' + slice.length + ' of ' + list.length + ' \u2014 Load more</button>';
+      tbl.after(wrap);
+      attachAutoLoad($('#fileMore'), () => { state.files.limit = limit + 80; renderFileBody(); });
+    }
+  }
   $$('[data-frow]', body).forEach(tr => tr.addEventListener('click', e => { if (e.target.closest('[data-stop]')) return; openDrawer(tr.dataset.frow); }));
   $$('[data-fsel]', body).forEach(cb => cb.addEventListener('change', () => { const p = cb.dataset.fsel; if (cb.checked) state.files.selected.add(p); else state.files.selected.delete(p); cb.closest('tr').classList.toggle('selected', cb.checked); syncSelAll(); renderBulkBar(); }));
   syncSelAll(); renderBulkBar();
@@ -1489,20 +1541,24 @@ function updateGateResults(){
   }
   const drift = FILES.filter(f => f.prevRating && f.prevRating !== f.rating);
   const sorted = [...g.all].sort((a, b) => (a.suppressed - b.suppressed) || (b.isNew - a.isNew) || a.rule.localeCompare(b.rule));
+  const gLimit = state.gate.limit || 100;
+  const gSlice = sorted.slice(0, gLimit);
+  const gMore = sorted.length > gSlice.length ? '<div style="text-align:center;margin:12px 0"><button class="btn btn-ghost btn-sm" id="gateMore">Showing ' + gSlice.length + ' of ' + sorted.length + ' \u2014 Load more</button></div>' : '';
   box.innerHTML = '<div class="card" style="--d:0;margin-bottom:16px"><h3>' + ic('alert', 15) + ' Violations <span class="sub">' + g.active.length + ' active \u00b7 ' + g.suppressedCount + ' suppressed</span></h3>' +
     (!p.enabled ? '<div class="banner" style="margin-bottom:12px">' + ic('info', 15) + '<div><b>RubyCritic provider disabled.</b> Only native Prism findings participate. The workbench still shows the last RubyCritic report, clearly labeled — never a silent \u201csuccess\u201d.</div></div>' : '') +
-    (sorted.length ? sorted.map(v => '<div class="vio-row' + (v.suppressed ? ' is-sup' : v.isNew ? ' is-new' : '') + '">' +
+    (gSlice.length ? gSlice.map(v => '<div class="vio-row' + (v.suppressed ? ' is-sup' : v.isNew ? ' is-new' : '') + '">' +
       '<span style="color:' + (v.level === 'error' ? 'var(--ruby)' : 'var(--amber)') + ';margin-top:2px">' + ic(v.level === 'error' ? 'alert' : 'info', 15) + '</span>' +
       '<div class="vio-main"><div class="vt"><span class="rule-chip ' + (v.provider === 'rubycritic' ? 'rc-rc' : 'rc-native') + '">' + v.rule + '</span>' + (v.suppressed ? '<span class="tag-sup">baselined</span>' : v.isNew ? '<span class="tag-new">NEW</span>' : '') + '</div>' +
       '<div class="vm">' + esc(v.msg) + '</div>' +
       '<div class="vio-fp">' + (v.path ? '<span class="fl" data-open-file="' + esc(v.path) + '">' + esc(v.path) + (v.line ? ':' + v.line : '') + '</span>' : '<span>repository-level</span>') + '<span>fp ' + v.fp + '</span></div></div>' +
-      '<button class="icon-btn' + (state.suppressed.has(v.fp) ? ' active' : '') + '" data-sup-fp="' + v.fp + '" data-sup-label="' + esc(v.rule) + '" title="' + (state.suppressed.has(v.fp) ? 'Un-suppress' : 'Suppress into baseline') + '">' + ic('bookmark', 14) + '</button></div>').join('')
+      '<button class="icon-btn' + (state.suppressed.has(v.fp) ? ' active' : '') + '" data-sup-fp="' + v.fp + '" data-sup-label="' + esc(v.rule) + '" title="' + (state.suppressed.has(v.fp) ? 'Un-suppress' : 'Suppress into baseline') + '">' + ic('bookmark', 14) + '</button></div>').join('') + gMore
       : '<div class="empty-state">' + ic('check', 30) + '<b>No violations under this policy</b><p>Loosen thresholds or disable the provider — the gate stays honest either way.</p></div>') + '</div>' +
     '<div class="card" style="--d:1"><h3>' + ic('branch', 15) + ' Rating drift since baseline <span class="sub">' + REPO.baselineRev + ' \u2192 ' + REPO.rev + '</span></h3>' +
     drift.map(f => { const worse = 'ABCDEF'.indexOf(f.rating) > 'ABCDEF'.indexOf(f.prevRating);
       return '<div class="drift-row">' + rbHtml(f.prevRating, 'sm') + '<span style="color:' + (worse ? 'var(--ruby2)' : 'var(--green)') + '">' + ic(worse ? 'arrDn' : 'arrUp', 13) + '</span>' + rbHtml(f.rating, 'sm') + '<span class="dp">' + esc(f.path) + '</span><span class="mono" style="color:' + (worse ? 'var(--ruby2)' : 'var(--green)') + '">' + (worse ? 'regressed' : 'improved') + '</span></div>'; }).join('') +
     '<div class="tip-card" style="margin-top:10px">Regressions become <span class="mono">rc.rating_drop</span> violations only when a file lands in <b>D/F territory</b> — improvements are celebrated, never penalized.</div></div>';
   bindCommon(box);
+  attachAutoLoad($('#gateMore'), () => { state.gate.limit = gLimit + 100; updateGateResults(); });
 }
 
 /* ============================== REFACTOR STUDIO ============================== */
@@ -1738,49 +1794,29 @@ function openExportModal(tab){
 function openRunModal(){
   if (state.running){ toast('Analysis already in progress', 'warn'); return; }
   state.running = true; updateTopbar();
-  const args = ['--format', 'json', '--no-browser', '--path', PROVIDER.reportDir.replace('~', '/Users/dev'), 'app', 'lib'];
-  const g0 = gateReport();
-  openModal('<div class="mo-head">' + ic('terminal', 18) + '<h3>RubyCritic provider \u00b7 run</h3><span class="pill" style="cursor:default"><span class="dot dot-run"></span>running</span></div>' +
-    '<div class="mo-body"><div class="cmd-block"><span style="color:var(--faint)">// child_process.spawn \u2014 argument array, never shell interpolation</span><br><span class="fn">spawn</span>(<span class="str">"rubycritic"</span>, [' + args.map(a => '<span class="str">"' + esc(a) + '"</span>').join(', ') + '], { timeout: <span style="color:var(--amber)">' + state.policy.timeoutMs + '</span> })</div>' +
-    '<div class="run-log" id="runLog"></div><div class="run-progress"><i id="runBar"></i></div></div>' +
-    '<div class="mo-foot"><span class="mo-stat" id="runStat">analyzing ' + REPO.name + ' @ ' + REPO.rev + '\u2026</span><button class="btn btn-danger" id="runCancel">' + ic('x', 14) + ' Cancel</button><button class="btn btn-primary" id="runDone" style="display:none">' + ic('download', 14) + ' View report</button></div>');
-  $('#runCancel').addEventListener('click', () => { cancelRun(); });
-  $('#runDone').addEventListener('click', () => { state.running = false; openExportModal('json'); });
-  const lines = [
-    ['lg-cmd', '$ rubycritic --format json --no-browser \u00b7 timeout ' + (state.policy.timeoutMs / 1000) + 's'],
-    ['lg-ok', '\u2713 executable resolved \u00b7 rubycritic ' + PROVIDER.version + ' (ruby ' + PROVIDER.ruby + ', isolated runtime)'],
-    ['lg-ok', '\u2713 read-only contract verified \u00b7 report dir outside repository'],
-    ['lg-step', '\u2192 reek: ' + ALL_SMELLS.length + ' smells across ' + FILES.filter(f => f.smellCount > 0).length + ' files (1.21s)'],
-    ['lg-step', '\u2192 flay: ' + CLUSTERS.length + ' structural clusters \u00b7 total mass ' + TOTAL_DUP_MASS + ' (0.63s)'],
-    ['lg-step', '\u2192 flog: ' + FILES.length + ' files scored \u00b7 max ' + fmt1(Math.max(...FILES.map(f => f.flog))) + ' (0.94s)'],
-    ['lg-step', '\u2192 churn: git history parsed \u00b7 ' + FILES.reduce((a, f) => a + f.churn, 0) + ' file-touch events'],
-    ['lg-ok', '\u2713 report.json written \u00b7 412 KB \u00b7 schema validated against pinned ' + PROVIDER.version],
-    ['lg-ok', '\u2713 normalized \u2192 rfe.quality/v1 \u00b7 ' + FILES.length + ' files \u00b7 ' + ALL_SMELLS.length + ' findings \u00b7 paths repository-relative'],
-    ['lg-ok', '\u2713 fingerprints matched \u00b7 ' + g0.newCount + ' new \u00b7 ' + g0.suppressedCount + ' baselined'],
-    ['lg-ok', '\u2713 quality gate re-evaluated \u00b7 ' + g0.verdict + (g0.active.length ? ' (' + g0.active.length + ' active)' : '')],
-    ['lg-info', 'done in ' + (PROVIDER.durationMs / 1000).toFixed(2) + 's \u00b7 exit 0 \u00b7 Prism metrics untouched']
-  ];
-  let i = 0;
-  const log = $('#runLog');
-  const timer = setInterval(() => {
-    if (!state.running){ clearInterval(timer); return; }
-    if (i >= lines.length){
-      clearInterval(timer); state.running = false; state.lastRun = Date.now(); updateTopbar();
-      const bar = $('#runBar'); if (bar) bar.style.width = '100%';
-      const stat = $('#runStat'); if (stat) stat.innerHTML = '<span style="color:var(--green)">\u2713 complete \u00b7 score ' + fmt1(CURRENT_SCORE) + ' (' + ratingOf(CURRENT_SCORE) + ') \u00b7 \u25b2 +' + fmt1(CURRENT_SCORE - BASELINE_SCORE) + ' vs baseline</span>';
-      const c = $('#runCancel'); if (c){ c.className = 'btn btn-ghost'; c.innerHTML = ic('x', 14) + ' Close'; c.onclick = closeModal; }
-      const dn = $('#runDone'); if (dn) dn.style.display = '';
-      const head = $('#modal .pill'); if (head) head.innerHTML = '<span class="dot dot-ok"></span>ok';
-      toast('Analysis complete \u00b7 ' + FILES.length + ' files \u00b7 score ' + fmt1(CURRENT_SCORE) + ' (+' + fmt1(CURRENT_SCORE - BASELINE_SCORE) + ')', 'ok');
-      refreshAfterMutation();
-      return;
-    }
-    const div = document.createElement('div'); div.className = lines[i][0]; div.textContent = lines[i][1];
-    if (log){ log.appendChild(div); log.scrollTop = log.scrollHeight; }
-    const bar = $('#runBar'); if (bar) bar.style.width = Math.round((i + 1) / lines.length * 100) + '%';
-    i++;
-  }, 330);
-  state.runTimers.push(timer);
+  openModal('<div class="mo-head">' + ic('terminal', 18) + '<h3>RubyCritic \u00b7 live run</h3><span class="pill" style="cursor:default"><span class="dot dot-run"></span>running</span></div>' +
+    '<div class="mo-body"><div class="run-log" id="runLog"><div class="lg-cmd">$ POST /api/run</div><div class="lg-info">Starting RubyCritic analysis on the server\u2026</div></div></div>' +
+    '<div class="mo-foot"><span class="mo-stat" id="runStat">analyzing ' + esc(REPO.name) + '\u2026</span><button class="btn btn-ghost" id="runCancel">' + ic('x', 14) + ' Close</button></div>');
+  $('#runCancel').addEventListener('click', () => { state.running = false; updateTopbar(); closeModal(); });
+  fetch('/api/run', { method: 'POST' })
+    .then(r => r.json())
+    .then(res => {
+      const log = $('#runLog');
+      const stat = $('#runStat');
+      if (log){
+        const div = document.createElement('div');
+        div.className = 'lg-ok';
+        div.textContent = res.started ? '\u2713 Run started \u2014 this page will reload automatically when report.json is ready.' : 'A run is already in progress on the server \u2014 waiting for completion.';
+        log.appendChild(div);
+      }
+      if (stat) stat.textContent = res.started ? 'running on server' : 'already running';
+    })
+    .catch(err => {
+      state.running = false; updateTopbar();
+      const log = $('#runLog');
+      if (log){ const div = document.createElement('div'); div.className = 'lg-err'; div.textContent = '\u2717 Failed to trigger run: ' + err.message; log.appendChild(div); }
+      const stat = $('#runStat'); if (stat) stat.textContent = 'error';
+    });
 }
 function cancelRun(){
   state.runTimers.forEach(t => clearInterval(t)); state.runTimers = [];

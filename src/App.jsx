@@ -9,7 +9,8 @@ export default function App() {
   const [tab, setTab] = useState('overview');
 
   useEffect(() => {
-    const ws = new WebSocket('ws://127.0.0.1:4310/ws');
+    const wsProtocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${wsProtocol}//${location.host}/ws`);
     ws.onopen = () => setStatus('connected');
     ws.onmessage = (e) => {
       const msg = JSON.parse(e.data);

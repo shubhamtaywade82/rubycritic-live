@@ -217,7 +217,7 @@ input[type=checkbox]:indeterminate::after{content:'';position:absolute;left:3px;
 .f-search input{width:100%;background:var(--surface);border:1px solid var(--line2);color:var(--text);border-radius:9px;padding:8px 12px 8px 32px;font-size:12.5px;outline:none;font-family:var(--body)}
 .f-search input:focus{border-color:var(--ruby)}
 .f-search svg{position:absolute;left:10px;top:50%;transform:translateY(-50%);color:var(--faint)}
-select{background:var(--surface);border:1px solid var(--line2);color:var(--text);border-radius:9px;padding:8px 28px 8px 10px;font-size:12px;font-family:var(--body);outline:none;cursor:pointer;appearance:none;-webkit-appearance:none;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%23c7a4b0' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 10px center}
+select{background:var(--surface);border:1px solid var(--line2);color:var(--text);border-radius:9px;padding:8px 28px 8px 10px;font-size:12px;font-family:var(--body);outline:none;cursor:pointer;appearance:none;-webkit-appearance:none;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%239aa5b1' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 10px center}
 select:focus{border-color:var(--ruby)}
 .chip{padding:6px 12px;border-radius:99px;border:1px solid var(--line2);background:var(--surface);color:var(--muted);font-size:11.5px;font-weight:600;cursor:pointer;transition:.15s;font-family:var(--body);display:inline-flex;align-items:center;gap:6px}
 .chip:hover{color:var(--text);border-color:var(--line3)}
@@ -489,13 +489,13 @@ input[type=range]::-moz-range-thumb{width:15px;height:15px;border-radius:50%;bac
 .ai-md h1{font-size:20px;border-bottom:1px solid #262d37;padding-bottom:6px}
 .ai-md h2{font-size:17px}
 .ai-md h3{font-size:15px}
-.ai-md p{margin:10px 0;color:#c7a4b0}
-.ai-md code{background:#120409;padding:2px 6px;border-radius:4px;font-family:'JetBrains Mono',monospace;font-size:12px;color:#a8e05f}
+.ai-md p{margin:10px 0;color:#9aa5b1}
+.ai-md code{background:#0b0f14;padding:2px 6px;border-radius:4px;font-family:'JetBrains Mono',monospace;font-size:12px;color:#8cd465}
 .ai-md pre{background:#0b0f14;padding:14px;border-radius:8px;overflow-x:auto;margin:12px 0;border:1px solid #262d37}
-.ai-md pre code{background:none;padding:0;color:#f6e9ee}
-.ai-md ul,.ai-md ol{margin:8px 0 8px 24px;color:#c7a4b0}
+.ai-md pre code{background:none;padding:0;color:#e6edf3;display:block}
+.ai-md ul,.ai-md ol{margin:8px 0 8px 24px;color:#9aa5b1}
 .ai-md li{margin:4px 0}
-.ai-md strong{color:#ff8a3d}
+.ai-md strong{color:#e3b341}
 .ai-md hr{border:none;border-top:1px solid #262d37;margin:16px 0}
 .ai-md .df-add{background:rgba(63,185,80,.14);color:#7ee787;display:block;padding:0 6px;margin:0 -6px}
 .ai-md .df-del{background:rgba(248,81,73,.14);color:#ffa198;display:block;padding:0 6px;margin:0 -6px}
@@ -1729,40 +1729,23 @@ function renderAIReview(root){
   const btn = $('#aiGenBtn');
   const status = $('#aiStatus');
   const result = $('#aiResult');
-  // Auto-generate review when the view is opened
-  setTimeout(() => { if (btn && !btn.disabled) btn.click(); }, 500);
   if (btn) btn.addEventListener('click', async () => {
-    const limit = $('#aiLimit') ? $('#aiLimit').value : '10';
+    const limit = $('#aiLimit') ? $('#aiLimit').value : '6';
     btn.disabled = true; btn.textContent = 'Generating...';
-    if (status) status.textContent = 'Reviewing up to ' + limit + ' files...';
-    if (result) result.innerHTML = '<span style="color:var(--muted)">Analyzing files (this may take a while)...</span>';
+    if (status) status.textContent = 'Reviewing up to ' + limit + ' hotspots...';
+    if (result) result.innerHTML = '<span style="color:var(--muted)">Building actionable fix plan with diffs...</span>';
     try {
-      const r = await fetch('/api/ai-review?limit=' + limit, { method: 'POST' });
+      const r = await fetch('/api/ai-review?limit=' + encodeURIComponent(limit), { method: 'POST' });
       const d = await r.json();
-      if (d.error) { if (result) result.innerHTML = '<span style="color:var(--ruby2)">' + esc(d.error) + '</span>'; }
+      if (d.error) { if (result) result.innerHTML = '<span style="color:#f85149">' + esc(d.error) + '</span>'; }
       else if (result) {
-        if (window.marked) {
-          result.innerHTML = window.marked.parse(d.review || '');
-          result.querySelectorAll('pre code.language-diff').forEach(el => {
-            const lines = (el.textContent || '').split('\n');
-            el.textContent = '';
-            lines.forEach(line => {
-              const span = document.createElement('span');
-              if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) span.className = 'df-hdr';
-              else if (line.startsWith('+')) span.className = 'df-add';
-              else if (line.startsWith('-')) span.className = 'df-del';
-              span.textContent = line + '\n';
-              el.appendChild(span);
-            });
-          });
-        }
-        else result.textContent = d.review || '';
+        renderMarkdownSafe(result, d.review || '');
         if (status) status.textContent = 'Model: ' + (d.model || '') + ' | Reviewed ' + (d.filesReviewed || 0) + ' of ' + (d.totalFiles || 0) + ' files';
       }
     } catch(e) {
-      if (result) result.innerHTML = '<span style="color:var(--ruby2)">Failed: ' + esc(e.message) + '</span>';
+      if (result) result.innerHTML = '<span style="color:#f85149">Failed: ' + esc(e.message) + '</span>';
     } finally {
-      btn.disabled = false; btn.textContent = ic('wand',14) + ' Regenerate';
+      btn.disabled = false; btn.innerHTML = ic('wand', 14) + ' Regenerate';
     }
   });
 }
@@ -1783,9 +1766,10 @@ function renderDrawer(){
     '<div class="dw-meta">' + rbHtml(f.rating, 'lg') + '<span class="dm">score <b>' + f.score + '</b>/100</span><span class="dm">churn ' + f.churn + '</span>' + (f.changed ? '<span class="dm" style="color:var(--blue)">\u25cf changed</span>' : '') + drift + '</div>' +
     '<div class="dw-tabs">' + [['findings','Findings'],['metrics','Metrics'],['graph','Graph context'],['refactor','Refactor']].map(t => '<button class="dw-tab' + (d.tab === t[0] ? ' on' : '') + '" data-dtab="' + t[0] + '">' + t[1] + '</button>').join('') + '</div></div>' +
     '<div class="dw-body" id="dwBody"></div>' +
-    '<div class="dw-foot"><button class="btn btn-primary btn-sm" id="dwQueue">' + ic('wand', 13) + ' Refactor queue</button><button class="btn btn-ghost btn-sm" id="dwSarif">' + ic('download', 13) + ' File SARIF</button><span style="flex:1"></span><span class="mono" style="font-size:10px;color:var(--faint)">rev ' + REPO.rev + ' \u00b7 rubycritic ' + PROVIDER.version + '</span></div>';
+    '<div class="dw-foot"><button class="btn btn-primary btn-sm" id="dwAiFix">' + ic('zap', 13) + ' AI Fix Plan</button><button class="btn btn-ghost btn-sm" id="dwQueue">' + ic('wand', 13) + ' Refactor queue</button><button class="btn btn-ghost btn-sm" id="dwSarif">' + ic('download', 13) + ' File SARIF</button><span style="flex:1"></span><span class="mono" style="font-size:10px;color:var(--faint)">rev ' + REPO.rev + ' \u00b7 rubycritic ' + PROVIDER.version + '</span></div>';
   renderDrawerBody();
   $('#dwClose').addEventListener('click', closeDrawer);
+  $('#dwAiFix').addEventListener('click', () => window.aiReviewFile(f.path));
   $$('[data-dtab]', dw).forEach(b => b.addEventListener('click', () => { state.drawer.tab = b.dataset.dtab; renderDrawer(); }));
   $('#dwQueue').addEventListener('click', () => { addToQueue(f.path); state.studioSel = f.path; closeDrawer(); switchView('studio'); });
   $('#dwSarif').addEventListener('click', () => { download('rfe-' + baseName(f.path) + '.sarif', JSON.stringify(buildSarif([f.path]), null, 2), 'application/sarif+json'); toast('File-level SARIF downloaded', 'ok'); });
@@ -1944,34 +1928,103 @@ window.addEventListener('resize', debounce(() => {
 setInterval(() => { const el = $('#sideRunTime'); if (el) el.textContent = timeAgo(state.lastRun); const ov = $('#ovRunTime'); if (ov) ov.textContent = timeAgo(state.lastRun); }, 30000);
 
 /* ============================== AI REVIEW HELPER ============================== */
-window.aiReviewFile = async function(path){
+const SAFE_MD_TAGS = new Set(['H1','H2','H3','H4','P','PRE','CODE','UL','OL','LI','STRONG','EM','B','I','HR','BR','BLOCKQUOTE','TABLE','THEAD','TBODY','TR','TH','TD','A']);
+const SAFE_MD_ATTRS = { A: new Set(['href','title']), CODE: new Set(['class']) };
+
+function sanitizeMarkdownHtml(rawHtml){
+  if (typeof DOMParser === 'undefined') return '';
+  const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
+  const walk = (node) => {
+    for (const child of [...node.childNodes]) {
+      if (child.nodeType !== 1) continue;
+      if (!SAFE_MD_TAGS.has(child.tagName)) { child.remove(); continue; }
+      const allowed = SAFE_MD_ATTRS[child.tagName] || new Set();
+      for (const attr of [...child.attributes]) {
+        const val = attr.value.trim().toLowerCase();
+        if (!allowed.has(attr.name) || (attr.name === 'href' && /^(javascript|data|vbscript):/.test(val))) {
+          child.removeAttribute(attr.name);
+        }
+      }
+      walk(child);
+    }
+  };
+  walk(doc.body);
+  return doc.body.innerHTML;
+}
+
+function highlightDiffs(container){
+  container.querySelectorAll('pre code.language-diff').forEach(el => {
+    const lines = (el.textContent || '').split('\n');
+    el.textContent = '';
+    for (const line of lines) {
+      const span = document.createElement('span');
+      if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) span.className = 'df-hdr';
+      else if (line.startsWith('+')) span.className = 'df-add';
+      else if (line.startsWith('-')) span.className = 'df-del';
+      span.textContent = line + '\n';
+      el.appendChild(span);
+    }
+  });
+}
+
+function renderMarkdownSafe(el, markdown){
+  if (window.marked) {
+    el.innerHTML = sanitizeMarkdownHtml(window.marked.parse(String(markdown || '')));
+    highlightDiffs(el);
+  } else {
+    el.textContent = String(markdown || '');
+  }
+}
+
+function openAiModal(title){
   const modal = document.createElement('div');
-  modal.style.cssText = 'position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,.7);display:flex;align-items:center;justify-content:center;padding:20px';
+  modal.style.cssText = 'position:fixed;inset:0;z-index:1000;background:rgba(1,4,9,.78);display:flex;align-items:center;justify-content:center;padding:20px';
   const box = document.createElement('div');
-  box.style.cssText = 'background:#161b22;color:#e6edf3;border:1px solid #323b48;border-radius:12px;max-width:min(1100px,95vw);max-height:90vh;overflow:auto;padding:32px;font-family:system-ui,sans-serif;font-size:14px;line-height:1.7';
-  box.classList.add('ai-md');
-  box.innerHTML = '<span style="color:var(--muted)">Reviewing ' + esc(path) + '...</span>';
-  const close = document.createElement('button');
-  close.textContent = 'Close';
-  close.style.cssText = 'margin-top:16px;padding:8px 16px;background:#1f6feb;color:#fff;border:none;border-radius:6px;cursor:pointer';
-  close.onclick = () => modal.remove();
-  box.appendChild(close);
+  box.className = 'ai-md';
+  box.style.cssText = 'background:#161b22;color:#e6edf3;border:1px solid #323b48;border-radius:12px;width:min(1040px,95vw);max-height:88vh;overflow:auto;padding:24px 28px;font-family:var(--body,system-ui,sans-serif);font-size:14px;line-height:1.65;box-shadow:0 20px 50px rgba(1,4,9,.65)';
+  const hdr = document.createElement('div');
+  hdr.style.cssText = 'display:flex;align-items:center;gap:10px;border-bottom:1px solid #262d37;padding-bottom:12px;margin-bottom:14px';
+  const heading = document.createElement('b');
+  heading.textContent = title;
+  heading.style.cssText = 'font-size:13.5px;color:#e6edf3;margin-right:auto;font-family:var(--mono,monospace)';
+  const copyBtn = document.createElement('button');
+  copyBtn.textContent = 'Copy plan';
+  copyBtn.style.cssText = 'padding:6px 12px;background:#242c38;color:#e6edf3;border:1px solid #323b48;border-radius:7px;cursor:pointer;font-size:12px';
+  const closeBtn = document.createElement('button');
+  closeBtn.textContent = 'Close';
+  closeBtn.style.cssText = 'padding:6px 12px;background:#1f6feb;color:#fff;border:none;border-radius:7px;cursor:pointer;font-size:12px;font-weight:600';
+  closeBtn.onclick = () => modal.remove();
+  hdr.append(heading, copyBtn, closeBtn);
+  const body = document.createElement('div');
+  box.append(hdr, body);
   modal.appendChild(box);
   modal.onclick = (e) => { if (e.target === modal) modal.remove(); };
   document.body.appendChild(modal);
+  return {
+    setLoading(msg){ body.innerHTML = '<span style="color:var(--muted)">' + esc(msg) + '</span>'; },
+    setError(msg){ body.innerHTML = '<span style="color:#f85149">' + esc(msg) + '</span>'; },
+    setMarkdown(md){
+      renderMarkdownSafe(body, md);
+      copyBtn.onclick = () => copyText(md, 'Fix plan copied');
+    },
+  };
+}
+
+window.aiReviewFile = async function(path){
+  const view = openAiModal('AI Fix Plan \u00b7 ' + path);
+  view.setLoading('Building actionable diff fix plan for ' + path + '...');
   try {
     const r = await fetch('/api/ai-review/file?path=' + encodeURIComponent(path), { method: 'POST' });
     const d = await r.json();
-    if (d.error) box.innerHTML = '<span style="color:var(--ruby2)">' + esc(d.error) + '</span>';
-    else if (window.marked) box.innerHTML = window.marked.parse(d.review || '') + '<br><br>' + close.outerHTML;
-    else box.textContent = d.review || '';
-  } catch(e) {
-    box.innerHTML = '<span style="color:var(--ruby2)">Failed: ' + esc(e.message) + '</span>';
+    if (d.error) view.setError(d.error);
+    else view.setMarkdown(d.review || 'No response.');
+  } catch (e) {
+    view.setError('Failed: ' + e.message);
   }
 };
 
 /* boot */
-try { buildChrome(); switchView('aireview'); }
+try { buildChrome(); switchView('overview'); }
 catch(err){ const r = document.getElementById('viewRoot'); if (r) r.innerHTML = '<div style="padding:40px;font-family:monospace;color:#79c0ff">Workbench boot error: ' + esc(err && err.message || err) + '</div>'; }
 </script>
 </body>

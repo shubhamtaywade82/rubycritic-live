@@ -1724,14 +1724,28 @@ function renderAIReview(root){
     '<select id="aiLimit" style="background:var(--surface);border:1px solid var(--line2);color:var(--text);border-radius:6px;padding:4px 8px">' +
       '<option value="5">Top 5</option><option value="10">Top 10</option><option value="25">Top 25</option><option value="50">Top 50</option><option value="100">Top 100</option><option value="99999">All files</option></select>' +
     '<button class="btn btn-primary" id="aiGenBtn">' + ic('wand', 14) + ' Generate Review</button>' +
+    '<button class="btn btn-ghost" id="aiCancelBtn" style="display:none">Cancel</button>' +
     '<span id="aiStatus" style="color:var(--muted);font-size:12px"></span></div>' +
+    '<div id="aiProgressWrap" style="display:none;margin-bottom:12px"><div style="height:6px;background:var(--bg2);border-radius:99px;overflow:hidden;border:1px solid var(--line)"><div id="aiProgressBar" style="height:100%;width:0%;background:var(--blue);transition:width .25s"></div></div></div>' +
     '<div id="aiResult" class="ai-md" style="min-height:200px;padding:16px;background:var(--bg2);border:1px solid var(--line);border-radius:10px;font-size:13px;line-height:1.7"></div></div>';
   const btn = $('#aiGenBtn');
+  const cancelBtn = $('#aiCancelBtn');
   const status = $('#aiStatus');
   const result = $('#aiResult');
+  const progressWrap = $('#aiProgressWrap');
+  const progressBar = $('#aiProgressBar');
+  if (cancelBtn) cancelBtn.addEventListener('click', async () => {
+    cancelBtn.disabled = true;
+    cancelBtn.textContent = 'Cancelling...';
+    try { await fetch('/api/ai-review/cancel', { method: 'POST' }); } catch (e) {}
+  });
   if (btn) btn.addEventListener('click', async () => {
     const limit = $('#aiLimit') ? $('#aiLimit').value : '6';
-    btn.disabled = true; btn.textContent = 'Generating...';
+    btn.disabled = true;
+    btn.innerHTML = ic('wand', 14) + ' Generating...';
+    if (cancelBtn) { cancelBtn.style.display = 'inline-flex'; cancelBtn.disabled = false; cancelBtn.textContent = 'Cancel'; }
+    if (progressWrap) progressWrap.style.display = 'block';
+    if (progressBar) progressBar.style.width = '0%';
     if (status) status.textContent = 'Reviewing up to ' + limit + ' hotspots...';
     if (result) result.innerHTML = '<span style="color:var(--muted)">Building actionable fix plan with diffs...</span>';
     try {
@@ -1740,12 +1754,18 @@ function renderAIReview(root){
       if (d.error) { if (result) result.innerHTML = '<span style="color:#f85149">' + esc(d.error) + '</span>'; }
       else if (result) {
         renderMarkdownSafe(result, d.review || '');
-        if (status) status.textContent = 'Model: ' + (d.model || '') + ' | Reviewed ' + (d.filesReviewed || 0) + ' of ' + (d.totalFiles || 0) + ' files';
+        if (status) {
+          const prefix = d.cancelled ? 'Cancelled (partial) \u00b7 ' : 'Model: ' + (d.model || '') + ' \u00b7 ';
+          status.textContent = prefix + 'Reviewed ' + (d.filesReviewed || 0) + ' of ' + (d.totalFiles || 0) + ' files';
+        }
       }
     } catch(e) {
       if (result) result.innerHTML = '<span style="color:#f85149">Failed: ' + esc(e.message) + '</span>';
     } finally {
-      btn.disabled = false; btn.innerHTML = ic('wand', 14) + ' Regenerate';
+      btn.disabled = false;
+      btn.innerHTML = ic('wand', 14) + ' Regenerate';
+      if (cancelBtn) cancelBtn.style.display = 'none';
+      if (progressWrap) progressWrap.style.display = 'none';
     }
   });
 }
@@ -1975,6 +1995,25 @@ function renderMarkdownSafe(el, markdown){
     el.textContent = String(markdown || '');
   }
 }
+
+window.updateAiProgress = function(m){
+  const wrap = document.getElementById('aiProgressWrap');
+  const bar = document.getElementById('aiProgressBar');
+  const status = document.getElementById('aiStatus');
+  if (!wrap || !bar) return;
+  if (m.stage === 'done' || m.stage === 'cancelled') return;
+  wrap.style.display = 'block';
+  const done = Number(m.filesDone) || 0;
+  const total = Number(m.filesTotal) || 0;
+  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+  bar.style.width = pct + '%';
+  if (status) {
+    const batch = Number(m.batch) || 0;
+    const batches = Number(m.batches) || 0;
+    const displayBatch = Math.min(batch + (m.stage === 'batch-start' ? 1 : 0), batches);
+    status.textContent = 'Reviewing ' + done + '/' + total + ' files' + (batches ? ' \u00b7 batch ' + displayBatch + '/' + batches : '');
+  }
+};
 
 function openAiModal(title){
   const modal = document.createElement('div');

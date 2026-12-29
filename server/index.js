@@ -10,8 +10,59 @@ import { fileURLToPath } from 'node:url';
 import chokidar from 'chokidar';
 import { buildSeedData } from './seed.js';
 import { buildFixPrompt, resolveOpenCodeModel, runOpenCode } from './ai-review.js';
+import { buildGate, buildSarif, resolveThresholds } from './quality.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const DEFAULT_RVM_RUBY = '/home/nemesis/.rvm/rubies/ruby-4.0.10/bin/ruby';
+const DEFAULT_RVM_RUBYCRITIC = '/home/nemesis/projects/ai-agents/rubycritic/bin/rubycritic';
+const DEFAULT_RVM_LIB = '/home/nemesis/projects/ai-agents/rubycritic/lib';
+const SEED_START = '/* ============================== SEED DATA ============================== */';
+const SEED_END = '/* ============================== STATE ============================== */';
+
+export const USAGE = `Usage: rubycritic-live [options]
+
+Options:
+  --project <path>   Rails project to analyze (default: PROJECT_ROOT or cwd)
+  --port <number>    HTTP port (default: PORT or 4310)
+  -h, --help         Show this help
+
+Environment:
+  PROJECT_ROOT, PROJECT_NAME, PORT, REPORTS_BASE,
+  RUBY_BIN, RUBYCRITIC_BIN, RUBYCRITIC_LIB,
+  OPENCODE_BIN, OPENCODE_MODEL, OPENCODE_API_KEY,
+  QUALITY_GATE_MIN_SCORE, QUALITY_GATE_MAX_SMELLS, QUALITY_GATE_MAX_COMPLEXITY`;
+
+export function parseCliArgs(argv = []) {
+  const out = { project: null, port: null, help: false, errors: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = String(argv[i]);
+    if (arg === '--help' || arg === '-h') {
+      out.help = true;
+    } else if (arg === '--project') {
+      const value = argv[++i];
+      if (!value || String(value).startsWith('-')) out.errors.push('--project requires a path');
+      else out.project = value;
+    } else if (arg.startsWith('--project=')) {
+      const value = arg.slice('--project='.length);
+      if (!value) out.errors.push('--project requires a path');
+      else out.project = value;
+    } else if (arg === '--port') {
+      const value = argv[++i];
+      const port = Number(value);
+      if (!Number.isInteger(port) || port < 0 || port > 65535) out.errors.push('--port must be an integer between 0 and 65535');
+      else out.port = port;
+    } else if (arg.startsWith('--port=')) {
+      const port = Number(arg.slice('--port='.length));
+      if (!Number.isInteger(port) || port < 0 || port > 65535) out.errors.push('--port must be an integer between 0 and 65535');
+      else out.port = port;
+    } else {
+      out.errors.push(`Unknown option: ${arg}`);
+    }
+  }
+  return out;
+}
 
 function loadDotEnv(fileUrl, log) {
   try {
@@ -21,237 +72,320 @@ function loadDotEnv(fileUrl, log) {
       if (match && !process.env[match[1]]) process.env[match[1]] = match[2].trim();
     }
   } catch (err) {
-    if (err.code !== 'ENOENT') log.warn(`Failed to load .env: ${err.message}`);
+    if (err.code !== 'ENOENT' && log?.warn) log.warn(`Failed to load .env: ${err.message}`);
   }
 }
 
-const DEFAULT_RVM_RUBY = '/home/nemesis/.rvm/rubies/ruby-4.0.10/bin/ruby';
-const DEFAULT_RVM_RUBYCRITIC = '/home/nemesis/projects/ai-agents/rubycritic/bin/rubycritic';
-const DEFAULT_RVM_LIB = '/home/nemesis/projects/ai-agents/rubycritic/lib';
+export async function createServer(options = {}) {
+  const cli = options.cli || {};
+  const app = Fastify({ logger: options.logger !== undefined ? options.logger : true });
+  if (options.loadEnv !== false) loadDotEnv(new URL('../.env', import.meta.url), app.log);
 
-const app = Fastify({ logger: true });
-loadDotEnv(new URL('../.env', import.meta.url), app.log);
+  let envPort = 4310;
+  if (process.env.PORT !== undefined && process.env.PORT !== '') {
+    const parsed = Number(process.env.PORT);
+    if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 65535) envPort = parsed;
+  }
+  const PORT = options.port ?? (Number.isInteger(cli.port) ? cli.port : envPort);
+  const rawProject = options.projectRoot ?? cli.project ?? process.env.PROJECT_ROOT ?? process.cwd();
+  const PROJECT_ROOT = path.resolve(rawProject);
+  const PROJECT_NAME = options.projectName || process.env.PROJECT_NAME || path.basename(PROJECT_ROOT);
+  const REPORTS_BASE = options.reportsBase || process.env.REPORTS_BASE || path.join(os.homedir(), '.rfe-live', 'reports');
+  const REPORT_DIR = path.join(REPORTS_BASE, 'current');
+  const REPORT_PATH = path.join(REPORT_DIR, 'report.json');
+  const WORKBENCH_PATH = options.workbenchPath || path.join(__dirname, '..', 'workbench.html');
 
-const PORT = Number(process.env.PORT) || 4310;
-const PROJECT_ROOT = process.env.PROJECT_ROOT || process.cwd();
-const PROJECT_NAME = process.env.PROJECT_NAME || path.basename(PROJECT_ROOT);
-const REPORTS_BASE = process.env.REPORTS_BASE || path.join(os.homedir(), '.rfe-live', 'reports');
-const REPORT_DIR = path.join(REPORTS_BASE, 'current');
-const REPORT_PATH = path.join(REPORT_DIR, 'report.json');
-const WORKBENCH_PATH = path.join(__dirname, '..', 'workbench.html');
-const SEED_START = '/* ============================== SEED DATA ============================== */';
-const SEED_END = '/* ============================== STATE ============================== */';
+  const RUBY_BIN = options.rubyBin || process.env.RUBY_BIN || (existsSync(DEFAULT_RVM_RUBY) ? DEFAULT_RVM_RUBY : 'ruby');
+  const RUBYCRITIC_BIN = options.rubycriticBin || process.env.RUBYCRITIC_BIN || (existsSync(DEFAULT_RVM_RUBYCRITIC) ? DEFAULT_RVM_RUBYCRITIC : 'rubycritic');
+  const RUBYCRITIC_LIB = options.rubycriticLib ?? process.env.RUBYCRITIC_LIB ?? (existsSync(DEFAULT_RVM_LIB) ? DEFAULT_RVM_LIB : '');
+  const OPENCODE_MODEL = resolveOpenCodeModel(options.opencodeModel ?? process.env.OPENCODE_MODEL);
+  const OPENCODE_BIN = options.opencodeBin || process.env.OPENCODE_BIN || 'opencode';
+  const runOpenCodeFn = options.runOpenCodeFn || runOpenCode;
 
-const RUBY_BIN = process.env.RUBY_BIN || (existsSync(DEFAULT_RVM_RUBY) ? DEFAULT_RVM_RUBY : 'ruby');
-const RUBYCRITIC_BIN = process.env.RUBYCRITIC_BIN || (existsSync(DEFAULT_RVM_RUBYCRITIC) ? DEFAULT_RVM_RUBYCRITIC : 'rubycritic');
-const RUBYCRITIC_LIB = process.env.RUBYCRITIC_LIB || (existsSync(DEFAULT_RVM_LIB) ? DEFAULT_RVM_LIB : '');
-const OPENCODE_MODEL = resolveOpenCodeModel(process.env.OPENCODE_MODEL);
-const OPENCODE_BIN = process.env.OPENCODE_BIN || 'opencode';
+  // Pair RVM ruby binary with its own gemset so a caller shell's GEM_HOME cannot cause Gem::ConflictError.
+  const RVM_MATCH = RUBY_BIN.match(/^(.*\/\.rvm)\/rubies\/([^/]+)\/bin\/ruby$/);
+  const DEFAULT_GEM_HOME = RVM_MATCH ? `${RVM_MATCH[1]}/gems/${RVM_MATCH[2]}` : undefined;
+  const ALLOWED_ORIGINS = new Set([
+    `http://127.0.0.1:${PORT}`,
+    `http://localhost:${PORT}`,
+    'http://127.0.0.1:5173',
+    'http://localhost:5173',
+  ]);
 
-// Pair RVM ruby binary with its own gemset so a caller shell's GEM_HOME cannot cause Gem::ConflictError.
-const RVM_MATCH = RUBY_BIN.match(/^(.*\/\.rvm)\/rubies\/([^/]+)\/bin\/ruby$/);
-const DEFAULT_GEM_HOME = RVM_MATCH ? `${RVM_MATCH[1]}/gems/${RVM_MATCH[2]}` : undefined;
-const ALLOWED_ORIGINS = new Set([
-  `http://127.0.0.1:${PORT}`,
-  `http://localhost:${PORT}`,
-  'http://127.0.0.1:5173',
-  'http://localhost:5173',
-]);
+  await app.register(fastifyCors, {
+    origin: (origin, cb) => {
+      if (!origin || ALLOWED_ORIGINS.has(origin)) return cb(null, true);
+      cb(null, false);
+    },
+  });
+  await app.register(fastifyWs);
+  mkdirSync(REPORT_DIR, { recursive: true });
 
-await app.register(fastifyCors, {
-  origin: (origin, cb) => {
-    if (!origin || ALLOWED_ORIGINS.has(origin)) return cb(null, true);
-    cb(null, false);
-  },
-});
-await app.register(fastifyWs);
-mkdirSync(REPORT_DIR, { recursive: true });
-
-const clients = new Set();
-function broadcast(msg) {
-  const data = JSON.stringify(msg);
-  for (const socket of clients) {
-    if (socket.readyState === 1) {
-      try { socket.send(data); } catch (err) { app.log.warn('ws send error: ' + err.message); }
+  const clients = new Set();
+  function broadcast(msg) {
+    const data = JSON.stringify(msg);
+    for (const socket of clients) {
+      if (socket.readyState === 1) {
+        try { socket.send(data); } catch (err) { app.log.warn('ws send error: ' + err.message); }
+      }
     }
   }
-}
-
-function loadReportFromDisk() {
-  if (!existsSync(REPORT_PATH)) return null;
-  try {
-    return JSON.parse(readFileSync(REPORT_PATH, 'utf8'));
-  } catch (err) {
-    app.log.warn('Failed to load cached report.json: ' + err.message);
-    return null;
+  function broadcastAi(payload) {
+    broadcast({ type: 'ai-progress', ...payload });
   }
-}
 
-function resolveTargetDirs() {
-  const dirs = ['app', 'lib'].filter((d) => existsSync(path.join(PROJECT_ROOT, d)));
-  return dirs.length > 0 ? dirs : ['.'];
-}
-
-let lastReport = loadReportFromDisk();
-let lastGeneratedAt = lastReport ? new Date().toISOString() : null;
-let running = false;
-let aiRunning = false;
-let cachedWorkbench = { key: null, html: null, gzip: null };
-
-function resetWorkbenchCache() {
-  cachedWorkbench = { key: null, html: null, gzip: null };
-}
-
-function buildRubyEnv() {
-  const gemHome = process.env.RUBY_BIN ? (process.env.GEM_HOME || DEFAULT_GEM_HOME) : DEFAULT_GEM_HOME;
-  const gemPath = gemHome ? `${gemHome}:${gemHome}@global` : process.env.GEM_PATH;
-  const rubyDir = path.isAbsolute(RUBY_BIN) ? `${path.dirname(RUBY_BIN)}:` : '';
-  const gemBin = gemHome ? `${gemHome}/bin:` : '';
-  const env = { ...process.env, PATH: `${rubyDir}${gemBin}${process.env.PATH || ''}` };
-  if (RUBYCRITIC_LIB) env.RUBYOPT = `-I${RUBYCRITIC_LIB}`;
-  if (gemHome) env.GEM_HOME = gemHome;
-  if (gemPath) env.GEM_PATH = gemPath;
-  return env;
-}
-
-function handleRunExit(code, stderr, stdout) {
-  app.log.info('rubycritic exit code: ' + code);
-  if (stdout) app.log.info('stdout: ' + stdout.slice(0, 300));
-  if (stderr) app.log.warn('stderr: ' + stderr.slice(0, 500));
-  running = false;
-  if (code !== 0 || !existsSync(REPORT_PATH)) {
-    broadcast({ type: 'error', message: `rubycritic failed (exit ${code}): ${stderr.slice(0, 500)}` });
-    return;
+  function loadReportFromDisk() {
+    if (!existsSync(REPORT_PATH)) return null;
+    try {
+      return JSON.parse(readFileSync(REPORT_PATH, 'utf8'));
+    } catch (err) {
+      app.log.warn('Failed to load cached report.json: ' + err.message);
+      return null;
+    }
   }
-  try {
-    lastReport = JSON.parse(readFileSync(REPORT_PATH, 'utf8'));
-    lastGeneratedAt = new Date().toISOString();
-    resetWorkbenchCache();
-    broadcast({ type: 'report', report: lastReport, generatedAt: lastGeneratedAt });
-  } catch (err) {
-    broadcast({ type: 'error', message: 'Failed to parse report.json: ' + err.message });
+
+  function resolveTargetDirs() {
+    const dirs = ['app', 'lib'].filter((d) => existsSync(path.join(PROJECT_ROOT, d)));
+    return dirs.length > 0 ? dirs : ['.'];
   }
-}
 
-function runRubycritic() {
-  if (running) return false;
-  running = true;
-  let settled = false;
-  broadcast({ type: 'status', status: 'running' });
+  let lastReport;
+  if (Object.prototype.hasOwnProperty.call(options, 'initialReport')) lastReport = options.initialReport;
+  else lastReport = loadReportFromDisk();
+  let lastGeneratedAt = options.generatedAt ?? (lastReport ? new Date().toISOString() : null);
+  let running = false;
+  let aiRunning = false;
+  let aiAbort = null;
+  let cachedWorkbench = { key: null, html: null, gzip: null };
+  let watcher = null;
+  let watchTimer = null;
 
-  const child = spawn(RUBY_BIN, [RUBYCRITIC_BIN, ...resolveTargetDirs(), '-f', 'json', '--no-browser', '--path', REPORT_DIR], {
-    cwd: PROJECT_ROOT,
-    env: buildRubyEnv(),
-    timeout: 300000,
-  });
+  function resetWorkbenchCache() {
+    cachedWorkbench = { key: null, html: null, gzip: null };
+  }
 
-  let stderr = '';
-  let stdout = '';
-  child.stdout.on('data', (d) => { stdout += d.toString(); });
-  child.stderr.on('data', (d) => { stderr += d.toString(); });
-  child.on('error', (err) => {
-    if (settled) return;
-    settled = true;
+  function buildRubyEnv() {
+    const gemHome = process.env.RUBY_BIN ? (process.env.GEM_HOME || DEFAULT_GEM_HOME) : DEFAULT_GEM_HOME;
+    const gemPath = gemHome ? `${gemHome}:${gemHome}@global` : process.env.GEM_PATH;
+    const rubyDir = path.isAbsolute(RUBY_BIN) ? `${path.dirname(RUBY_BIN)}:` : '';
+    const gemBin = gemHome ? `${gemHome}/bin:` : '';
+    const env = { ...process.env, PATH: `${rubyDir}${gemBin}${process.env.PATH || ''}` };
+    if (RUBYCRITIC_LIB) env.RUBYOPT = `-I${RUBYCRITIC_LIB}`;
+    if (gemHome) env.GEM_HOME = gemHome;
+    if (gemPath) env.GEM_PATH = gemPath;
+    return env;
+  }
+
+  function handleRunExit(code, stderr, stdout) {
+    app.log.info('rubycritic exit code: ' + code);
+    if (stdout) app.log.info('stdout: ' + stdout.slice(0, 300));
+    if (stderr) app.log.warn('stderr: ' + stderr.slice(0, 500));
     running = false;
-    app.log.error('spawn error: ' + err.message);
-    broadcast({ type: 'error', message: 'Failed to spawn rubycritic: ' + err.message });
+    if (code !== 0 || !existsSync(REPORT_PATH)) {
+      broadcast({ type: 'error', message: `rubycritic failed (exit ${code}): ${stderr.slice(0, 500)}` });
+      return;
+    }
+    try {
+      lastReport = JSON.parse(readFileSync(REPORT_PATH, 'utf8'));
+      lastGeneratedAt = new Date().toISOString();
+      resetWorkbenchCache();
+      broadcast({ type: 'report', report: lastReport, generatedAt: lastGeneratedAt });
+    } catch (err) {
+      broadcast({ type: 'error', message: 'Failed to parse report.json: ' + err.message });
+    }
+  }
+
+  function runRubycritic() {
+    if (running) return false;
+    running = true;
+    let settled = false;
+    broadcast({ type: 'status', status: 'running' });
+
+    const child = spawn(RUBY_BIN, [RUBYCRITIC_BIN, ...resolveTargetDirs(), '-f', 'json', '--no-browser', '--path', REPORT_DIR], {
+      cwd: PROJECT_ROOT,
+      env: buildRubyEnv(),
+      timeout: 300000,
+    });
+
+    let stderr = '';
+    let stdout = '';
+    child.stdout.on('data', (d) => { stdout += d.toString(); });
+    child.stderr.on('data', (d) => { stderr += d.toString(); });
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      running = false;
+      app.log.error('spawn error: ' + err.message);
+      broadcast({ type: 'error', message: 'Failed to spawn rubycritic: ' + err.message });
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      handleRunExit(code, stderr, stdout);
+    });
+    return true;
+  }
+
+  app.get('/api/status', async () => ({
+    running,
+    aiRunning,
+    hasReport: Boolean(lastReport),
+    generatedAt: lastGeneratedAt,
+    projectRoot: PROJECT_ROOT,
+  }));
+
+  app.get('/api/report', async (req, reply) => {
+    if (!lastReport) lastReport = loadReportFromDisk();
+    if (!lastReport) return reply.code(404).send({ error: 'no report yet; POST /api/run' });
+    return lastReport;
   });
-  child.on('close', (code) => {
-    if (settled) return;
-    settled = true;
-    handleRunExit(code, stderr, stdout);
+
+  app.post('/api/run', async () => ({ started: runRubycritic(), running }));
+
+  app.get('/api/gate', async (req, reply) => {
+    if (!lastReport) return reply.code(404).send({ error: 'no report yet' });
+    const thresholds = resolveThresholds(req.query || {}, process.env);
+    return buildGate(lastReport, thresholds);
   });
-  return true;
-}
 
-app.get('/api/status', async () => ({
-  running,
-  aiRunning,
-  hasReport: Boolean(lastReport),
-  generatedAt: lastGeneratedAt,
-  projectRoot: PROJECT_ROOT,
-}));
+  app.get('/api/sarif', async (req, reply) => {
+    if (!lastReport) return reply.code(404).send({ error: 'no report yet' });
+    const sarif = buildSarif(lastReport, { toolVersion: options.toolVersion || '0.1.0' });
+    reply.type('application/sarif+json; charset=utf-8');
+    if (req.query?.download === '1') {
+      reply.header('Content-Disposition', 'attachment; filename="rubycritic-report.sarif"');
+    }
+    return sarif;
+  });
 
-app.get('/api/report', async (req, reply) => {
-  if (!lastReport) lastReport = loadReportFromDisk();
-  if (!lastReport) return reply.code(404).send({ error: 'no report yet; POST /api/run' });
-  return lastReport;
-});
+  app.post('/api/ai-review', async (req, reply) => {
+    if (!lastReport) return reply.code(404).send({ error: 'no report yet' });
+    if (aiRunning) return reply.code(409).send({ error: 'AI fix plan already running' });
 
-app.post('/api/run', async () => ({ started: runRubycritic(), running }));
-
-app.post('/api/ai-review', async (req, reply) => {
-  if (!lastReport) return reply.code(404).send({ error: 'no report yet' });
-  if (aiRunning) return reply.code(409).send({ error: 'AI fix plan already running' });
-  aiRunning = true;
-  try {
-    const mods = lastReport.analysed_modules || [];
+    const mods = Array.isArray(lastReport.analysed_modules) ? lastReport.analysed_modules : [];
     const allFilesWithSmells = mods
       .filter((m) => (m.smells || []).length > 0)
       .sort((a, b) => (b.complexity || 0) * Math.max(1, b.churn || 0) - (a.complexity || 0) * Math.max(1, a.churn || 0));
-    const limit = Math.min(parseInt(req.query?.limit || '6', 10) || 6, allFilesWithSmells.length);
+    const parsedLimit = parseInt(req.query?.limit ?? '6', 10);
+    const limit = Math.max(1, Math.min(Number.isNaN(parsedLimit) ? 6 : parsedLimit, allFilesWithSmells.length));
     const selected = allFilesWithSmells.slice(0, limit);
+    if (selected.length === 0) {
+      return {
+        model: OPENCODE_MODEL,
+        review: '# Actionable Fix Plan\n\nNo files with RubyCritic smells were found.',
+        filesReviewed: 0,
+        totalFiles: 0,
+        cancelled: false,
+      };
+    }
+
+    aiRunning = true;
+    const controller = new AbortController();
+    aiAbort = controller;
+    const totalBatches = Math.ceil(selected.length / 3);
+    let filesDone = 0;
+    let batchDone = 0;
+    let cancelled = false;
     const batches = [];
-    for (let i = 0; i < selected.length; i += 3) {
-      const prompt = buildFixPrompt(PROJECT_ROOT, selected.slice(i, i + 3), { score: lastReport.score, maxLines: 120 });
-      const res = await runOpenCode(prompt, {
-        bin: OPENCODE_BIN, model: OPENCODE_MODEL, cwd: PROJECT_ROOT,
+    broadcastAi({ stage: 'start', batch: 0, batches: totalBatches, filesDone: 0, filesTotal: selected.length });
+    try {
+      for (let i = 0; i < selected.length; i += 3) {
+        if (controller.signal.aborted) { cancelled = true; break; }
+        const batch = selected.slice(i, i + 3);
+        broadcastAi({ stage: 'batch-start', batch: batchDone, batches: totalBatches, filesDone, filesTotal: selected.length });
+        const prompt = buildFixPrompt(PROJECT_ROOT, batch, { score: lastReport.score, maxLines: 120 });
+        const res = await runOpenCodeFn(prompt, {
+          bin: OPENCODE_BIN,
+          model: OPENCODE_MODEL,
+          cwd: PROJECT_ROOT,
+          signal: controller.signal,
+          onWarn: (msg) => app.log.warn(msg),
+        });
+        if (res.cancelled || controller.signal.aborted) { cancelled = true; break; }
+        if (res.ok) batches.push(res.text);
+        else batches.push(`### Batch ${batchDone + 1} failed: ${res.error}`);
+        filesDone += batch.length;
+        batchDone++;
+        broadcastAi({ stage: 'batch-done', batch: batchDone, batches: totalBatches, filesDone, filesTotal: selected.length });
+      }
+      const footer = cancelled
+        ? `\n\n> Review cancelled after ${filesDone} of ${selected.length} files.`
+        : '';
+      const review = `# Actionable Fix Plan (${selected.length} top hotspots)\n\n${batches.join('\n\n---\n\n') || 'Review cancelled before any files were reviewed.'}${footer}`;
+      broadcastAi({ stage: cancelled ? 'cancelled' : 'done', batch: batchDone, batches: totalBatches, filesDone, filesTotal: selected.length });
+      return {
+        model: OPENCODE_MODEL,
+        review,
+        filesReviewed: filesDone,
+        totalFiles: allFilesWithSmells.length,
+        cancelled,
+      };
+    } finally {
+      aiRunning = false;
+      if (aiAbort === controller) aiAbort = null;
+    }
+  });
+
+  app.post('/api/ai-review/cancel', async () => {
+    if (!aiRunning || !aiAbort) return { cancelled: false };
+    aiAbort.abort();
+    return { cancelled: true };
+  });
+
+  app.post('/api/ai-review/file', async (req, reply) => {
+    if (!lastReport) return reply.code(404).send({ error: 'no report yet' });
+    if (aiRunning) return reply.code(409).send({ error: 'AI fix plan already running' });
+    const filePath = req.query?.path || req.body?.path;
+    if (!filePath) return reply.code(400).send({ error: 'path required' });
+    const mods = Array.isArray(lastReport.analysed_modules) ? lastReport.analysed_modules : [];
+    const mod = mods.find((m) => m.path === filePath);
+    if (!mod) return reply.code(404).send({ error: 'file not found in report' });
+
+    aiRunning = true;
+    const controller = new AbortController();
+    aiAbort = controller;
+    try {
+      const prompt = buildFixPrompt(PROJECT_ROOT, [mod], { score: lastReport.score, maxLines: 220, single: true });
+      const res = await runOpenCodeFn(prompt, {
+        bin: OPENCODE_BIN,
+        model: OPENCODE_MODEL,
+        cwd: PROJECT_ROOT,
+        signal: controller.signal,
         onWarn: (msg) => app.log.warn(msg),
       });
-      batches.push(res.ok ? res.text : `### Batch ${Math.floor(i / 3) + 1} failed: ${res.error}`);
+      if (res.cancelled) return { model: OPENCODE_MODEL, path: filePath, cancelled: true, review: 'Review cancelled.' };
+      if (!res.ok) return reply.code(500).send({ error: 'AI fix plan failed: ' + res.error });
+      return { model: OPENCODE_MODEL, path: filePath, review: res.text };
+    } finally {
+      aiRunning = false;
+      if (aiAbort === controller) aiAbort = null;
     }
-    const review = `# Actionable Fix Plan (${selected.length} top hotspots)\n\n${batches.join('\n\n---\n\n')}`;
-    return { model: OPENCODE_MODEL, review, filesReviewed: selected.length, totalFiles: allFilesWithSmells.length };
-  } finally {
-    aiRunning = false;
-  }
-});
-
-app.post('/api/ai-review/file', async (req, reply) => {
-  if (!lastReport) return reply.code(404).send({ error: 'no report yet' });
-  if (aiRunning) return reply.code(409).send({ error: 'AI fix plan already running' });
-  const filePath = req.query?.path || req.body?.path;
-  if (!filePath) return reply.code(400).send({ error: 'path required' });
-  const mod = (lastReport.analysed_modules || []).find((m) => m.path === filePath);
-  if (!mod) return reply.code(404).send({ error: 'file not found in report' });
-  aiRunning = true;
-  try {
-    const prompt = buildFixPrompt(PROJECT_ROOT, [mod], { score: lastReport.score, maxLines: 220, single: true });
-    const res = await runOpenCode(prompt, {
-      bin: OPENCODE_BIN, model: OPENCODE_MODEL, cwd: PROJECT_ROOT,
-      onWarn: (msg) => app.log.warn(msg),
-    });
-    if (!res.ok) return reply.code(500).send({ error: 'AI fix plan failed: ' + res.error });
-    return { model: OPENCODE_MODEL, path: filePath, review: res.text };
-  } finally {
-    aiRunning = false;
-  }
-});
-
-app.register(async (fastify) => {
-  // @fastify/websocket v10 passes (socket, request) directly instead of a connection wrapper.
-  fastify.get('/ws', { websocket: true }, (socket) => {
-    clients.add(socket);
-    if (lastReport) {
-      socket.send(JSON.stringify({ type: 'report', report: lastReport, generatedAt: lastGeneratedAt, initial: true }));
-    }
-    socket.on('close', () => clients.delete(socket));
   });
-});
 
-function renderWorkbench() {
-  const key = lastGeneratedAt || 'none';
-  if (cachedWorkbench.key === key && cachedWorkbench.html) return cachedWorkbench;
-  let html = readFileSync(WORKBENCH_PATH, 'utf8');
-  if (lastReport) {
-    const seed = buildSeedData(lastReport, { repoName: PROJECT_NAME, reportDir: REPORT_DIR });
-    const start = html.indexOf(SEED_START);
-    const end = html.indexOf(SEED_END);
-    if (start >= 0 && end > start) {
-      html = `${html.slice(0, start)}${SEED_START}\n${seed}\n${html.slice(end)}`;
+  app.register(async (fastify) => {
+    // @fastify/websocket v10 passes (socket, request) directly instead of a connection wrapper.
+    fastify.get('/ws', { websocket: true }, (socket) => {
+      clients.add(socket);
+      if (lastReport) {
+        socket.send(JSON.stringify({ type: 'report', report: lastReport, generatedAt: lastGeneratedAt, initial: true }));
+      }
+      socket.on('close', () => clients.delete(socket));
+    });
+  });
+
+  function renderWorkbench() {
+    const key = lastGeneratedAt || 'none';
+    if (cachedWorkbench.key === key && cachedWorkbench.html) return cachedWorkbench;
+    let html = readFileSync(WORKBENCH_PATH, 'utf8');
+    if (lastReport) {
+      const seed = buildSeedData(lastReport, { repoName: PROJECT_NAME, reportDir: REPORT_DIR });
+      const start = html.indexOf(SEED_START);
+      const end = html.indexOf(SEED_END);
+      if (start >= 0 && end > start) {
+        html = `${html.slice(0, start)}${SEED_START}\n${seed}\n${html.slice(end)}`;
+      }
     }
-  }
-  const reload = `<script>
+    const reload = `<script>
 (function(){
   try {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -264,7 +398,10 @@ function renderWorkbench() {
           const dot = document.getElementById('sideStatusDot');
           const txt = document.getElementById('sideStatusTxt');
           if (dot) dot.className = 'dot ' + (m.status === 'running' ? 'dot-run' : 'dot-ok');
-          if (txt) txt.textContent = m.status === 'running' ? 'analyzing…' : 'provider ok';
+          if (txt) txt.textContent = m.status === 'running' ? 'analyzing\u2026' : 'provider ok';
+        }
+        if (m.type === 'ai-progress' && typeof window.updateAiProgress === 'function') {
+          window.updateAiProgress(m);
         }
         if (m.type === 'error') {
           const dot = document.getElementById('sideStatusDot');
@@ -277,30 +414,66 @@ function renderWorkbench() {
   } catch {}
 })();
 </script>`;
-  const body = html.replace('</body>', reload + '</body>');
-  cachedWorkbench = { key, html: body, gzip: gzipSync(body) };
-  return cachedWorkbench;
+    const body = html.replace('</body>', reload + '</body>');
+    cachedWorkbench = { key, html: body, gzip: gzipSync(body) };
+    return cachedWorkbench;
+  }
+
+  app.get('/', async (req, reply) => {
+    const { html, gzip } = renderWorkbench();
+    const accept = String(req.headers['accept-encoding'] || '');
+    reply.header('Vary', 'Accept-Encoding').type('text/html; charset=utf-8');
+    if (accept.includes('gzip')) {
+      return reply.header('Content-Encoding', 'gzip').send(gzip);
+    }
+    return reply.send(html);
+  });
+
+  async function start() {
+    await app.listen({ port: PORT, host: '127.0.0.1' });
+    app.log.info(`rubycritic-live on http://127.0.0.1:${PORT}`);
+    if (options.watch !== false) {
+      const watchPaths = resolveTargetDirs().map((d) => path.join(PROJECT_ROOT, d));
+      watcher = chokidar.watch(watchPaths, { ignored: /(node_modules|\.git|tmp\/rubycritic)/, ignoreInitial: true });
+      watcher.on('all', () => {
+        clearTimeout(watchTimer);
+        watchTimer = setTimeout(runRubycritic, 1500);
+      });
+    }
+    if (options.autoRun !== false) runRubycritic();
+    return app;
+  }
+
+  async function close() {
+    clearTimeout(watchTimer);
+    if (watcher) {
+      await watcher.close();
+      watcher = null;
+    }
+    await app.close();
+  }
+
+  return {
+    app,
+    start,
+    close,
+    runRubycritic,
+    state: () => ({ running, aiRunning, lastReport, lastGeneratedAt, projectRoot: PROJECT_ROOT }),
+  };
 }
 
-app.get('/', async (req, reply) => {
-  const { html, gzip } = renderWorkbench();
-  const accept = String(req.headers['accept-encoding'] || '');
-  reply.header('Vary', 'Accept-Encoding').type('text/html; charset=utf-8');
-  if (accept.includes('gzip')) {
-    return reply.header('Content-Encoding', 'gzip').send(gzip);
+const isEntry = process.argv[1] && path.resolve(process.argv[1]) === __filename;
+if (isEntry) {
+  const cli = parseCliArgs(process.argv.slice(2));
+  if (cli.help) {
+    console.log(USAGE);
+    process.exit(0);
   }
-  return reply.send(html);
-});
-
-let watchTimer = null;
-const watchPaths = resolveTargetDirs().map((d) => path.join(PROJECT_ROOT, d));
-const watcher = chokidar.watch(watchPaths, { ignored: /(node_modules|\.git|tmp\/rubycritic)/, ignoreInitial: true });
-watcher.on('all', () => {
-  clearTimeout(watchTimer);
-  watchTimer = setTimeout(runRubycritic, 1500);
-});
-
-app.listen({ port: PORT, host: '127.0.0.1' }).then(() => {
-  app.log.info(`rubycritic-live on http://127.0.0.1:${PORT}`);
-  runRubycritic();
-});
+  if (cli.errors.length > 0) {
+    console.error(cli.errors.join('\n'));
+    console.error(`\n${USAGE}`);
+    process.exit(1);
+  }
+  const server = await createServer({ cli });
+  await server.start();
+}

@@ -108,18 +108,43 @@ export function runOpenCode(prompt, options = {}) {
   const model = options.model || resolveOpenCodeModel(process.env.OPENCODE_MODEL);
   const env = { ...process.env };
   if (!process.env.OPENCODE_API_KEY) delete env.OPENCODE_API_KEY;
+  const signal = options.signal;
 
   return new Promise((resolve) => {
     let settled = false;
     let stdout = '';
     let stderr = '';
+    let child = null;
+    let killTimer = null;
+
+    const cleanup = () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
     const finish = (result) => {
       if (!settled) {
         settled = true;
+        cleanup();
         resolve(result);
       }
     };
-    const child = spawnFn(bin, ['run', '-m', model, '--format', 'json'], {
+    const onAbort = () => {
+      if (child) {
+        try { child.kill('SIGTERM'); } catch {}
+        killTimer = setTimeout(() => {
+          try { child.kill('SIGKILL'); } catch {}
+        }, 2000);
+        if (killTimer.unref) killTimer.unref();
+      }
+      finish({ ok: false, cancelled: true, error: 'cancelled' });
+    };
+
+    if (signal?.aborted) {
+      finish({ ok: false, cancelled: true, error: 'cancelled' });
+      return;
+    }
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
+    child = spawnFn(bin, ['run', '-m', model, '--format', 'json'], {
       cwd: options.cwd || process.cwd(),
       timeout: options.timeoutMs || 300000,
       env,
@@ -129,6 +154,7 @@ export function runOpenCode(prompt, options = {}) {
     child.stderr.on('data', (d) => { stderr += d.toString(); });
     child.on('error', (err) => finish({ ok: false, error: `Failed to spawn opencode: ${err.message}` }));
     child.on('close', (code) => {
+      if (settled) return;
       if (code !== 0) return finish({ ok: false, error: stderr.slice(0, 500) || `opencode exited ${code}` });
       finish({ ok: true, text: parseOpenCodeJsonl(stdout, options.onWarn) });
     });

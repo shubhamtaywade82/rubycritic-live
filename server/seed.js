@@ -24,7 +24,7 @@ function shortHash(input) {
   return (h1.toString(16) + h2.toString(16)).slice(0, 8);
 }
 
-function mapReport(report) {
+export function mapReport(report) {
   const mods = Array.isArray(report?.analysed_modules) ? report.analysed_modules : [];
   const files = mods.map((m) => {
     const rating = m.rating || 'C';
@@ -43,6 +43,7 @@ function mapReport(report) {
     if (smells.length >= MAX_SMELLS) break;
     const fileId = shortHash(String(mod.path || ''));
     for (const s of mod.smells || []) {
+      if (smells.length >= MAX_SMELLS) break;
       const type = s.type || 'Smell';
       const loc = (s.locations && s.locations[0]) || {};
       const method = (s.context || type).split('::').pop();

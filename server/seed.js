@@ -37,7 +37,10 @@ function mapReport(report) {
 
   const smells = [];
   const smellTypes = {};
+  // Cap smells to keep the generated HTML small and fast.
+  const MAX_SMELLS = 500;
   for (const mod of mods) {
+    if (smells.length >= MAX_SMELLS) break;
     const fileId = shortHash(String(mod.path || ''));
     for (const s of mod.smells || []) {
       const type = s.type || 'Smell';
@@ -74,7 +77,7 @@ export function buildSeedData(report, options = {}) {
   const trend = [[today, score]];
 
   return `
-const RATING_COLORS = { A:'#2fd6a3', B:'#a8e05f', C:'#ffc53d', D:'#ff8a3d', E:'#ff5c5c', F:'#ff2e5f' };
+const RATING_COLORS = { A:'#3fb950', B:'#8cd465', C:'#e3b341', D:'#db6d28', E:'#f85149', F:'#da3633' };
 function ratingOf(score){ for (const [t, r] of [[90,'A'],[75,'B'],[60,'C'],[45,'D'],[30,'E'],[0,'F']]) if (score >= t) return r; return 'F'; }
 const REPO = { name:${safeJson(repoName)}, branch:'main', rev:'HEAD', baselineRev:'HEAD', baselineDate:'' };
 const PROVIDER = { name:'rubycritic', version:${safeJson(version)}, ruby:'', reek:'-', flay:'-', flog:'-', durationMs:0, exitCode:0, reportDir:${safeJson(reportDir)} };
@@ -93,9 +96,9 @@ function callersOf(path){ return []; }
 function depsOf(path){ return []; }
 function impactOf(path){ return { dependents:[], features:[] }; }
 function kindOf(path){ if (path.includes('/controllers/')) return 'controller'; if (path.includes('/models/')) return 'model'; if (path.includes('/jobs/')) return 'job'; if (path.includes('/mailers/')) return 'mailer'; if (path.includes('/lib/')) return 'lib'; if (path.includes('/serializers/')) return 'serializer'; return 'service'; }
-const KIND_COLORS = { controller:'#3fb6ff', model:'#a8e05f', job:'#ffb020', service:'#ff2e5f', lib:'#8b5cf6', mailer:'#22d3ee', serializer:'#ff4ecd' };
+const KIND_COLORS = { controller:'#58a6ff', model:'#8cd465', job:'#d29922', service:'#f85149', lib:'#818cf8', mailer:'#39c5cf', serializer:'#a5d6ff' };
 const SMELL_TYPES = ${safeJson(smellTypes)};
-const CAT_PALETTE = ['#ff2e5f','#ff4ecd','#8b5cf6','#3fb6ff','#ffb020','#ff8a3d','#a8e05f','#2fd6a3','#22d3ee','#ff5c5c','#c084fc','#fda4af'];
+const CAT_PALETTE = ['#f85149','#db6d28','#d29922','#58a6ff','#39c5cf','#818cf8','#3fb950','#8cd465','#a5d6ff','#6366f1','#9aa5b1','#e3b341'];
 const HAND_SMELLS = {};
 const METHOD_POOLS = {};
 const GENERIC_METHODS = { service:['call','process','build','validate','execute','transform'] };
@@ -104,7 +107,7 @@ const ALL_SMELLS = ${safeJson(smells)};
 const smellsByPath = Object.create(null);
 for (const s of ALL_SMELLS) { (smellsByPath[s.path] || (smellsByPath[s.path] = [])).push(s); }
 const smellsOf = path => smellsByPath[path] || [];
-const SEV_COLORS = { high:'#ff2e5f', medium:'#ffb020', low:'#3fb6ff' };
+const SEV_COLORS = { high:'#f85149', medium:'#d29922', low:'#58a6ff' };
 const CLUSTERS = [];
 const TOTAL_DUP_MASS = 0;
 function clustersOf(path){ return []; }

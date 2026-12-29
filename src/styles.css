@@ -1,7 +1,7 @@
 * { box-sizing: border-box; margin: 0; padding: 0; }
 :root {
-  --bg: #0b1020; --panel: #131a2e; --line: #1f2a44; --text: #e6edf3; --muted: #8b949e;
-  --accent: #ff2e5f; --green: #2fd6a3; --amber: #ffb020;
+  --bg: #0d1117; --panel: #161b22; --line: #262d37; --text: #e6edf3; --muted: #9aa5b1;
+  --accent: #58a6ff; --green: #3fb950; --amber: #d29922; --red: #f85149;
 }
 body { background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, sans-serif; }
 .app { min-height: 100vh; display: flex; flex-direction: column; }
@@ -12,7 +12,7 @@ body { background: var(--bg); color: var(--text); font-family: system-ui, -apple
 .dot { width: 8px; height: 8px; border-radius: 50%; background: #555; }
 .dot.ready, .dot.connected { background: var(--green); }
 .dot.running { background: var(--amber); animation: blink 1s infinite; }
-.dot.error\:*, .dot.disconnected { background: var(--accent); }
+.dot.disconnected { background: var(--red); }
 @keyframes blink { 50% { opacity: .4; } }
 .tabs { display: flex; gap: 4px; margin-left: auto; }
 .tabs button { background: transparent; border: 1px solid var(--line); color: var(--text); padding: 6px 14px; border-radius: 6px; cursor: pointer; text-transform: capitalize; }

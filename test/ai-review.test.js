@@ -118,3 +118,25 @@ test('runOpenCode returns clean error on spawn failure', async () => {
   assert.equal(res.ok, false);
   assert.match(res.error, /ENOENT/);
 });
+
+test('runOpenCode aborts the child process and returns cancelled', async () => {
+  let killedWith = null;
+  const fakeSpawn = () => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.stdin = new PassThrough();
+    child.kill = (sig) => { killedWith = sig; return true; };
+    return child;
+  };
+
+  const controller = new AbortController();
+  const pending = runOpenCode('PROMPT', { spawnFn: fakeSpawn, signal: controller.signal });
+  controller.abort();
+  const res = await pending;
+  assert.deepEqual(res, { ok: false, cancelled: true, error: 'cancelled' });
+  assert.equal(killedWith, 'SIGTERM');
+
+  const already = await runOpenCode('PROMPT', { spawnFn: fakeSpawn, signal: controller.signal });
+  assert.equal(already.cancelled, true);
+});

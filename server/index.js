@@ -198,7 +198,7 @@ function buildFixPrompt(modules, options) {
     'For EACH file, output these exact sections:',
     '1. **Fix first (priority)** — the single highest-impact change based on churn x complexity.',
     '2. **Step-by-step fix plan** — numbered edits referencing exact line numbers and method names from the source excerpt.',
-    '3. **Suggested refactor (Before -> After)** — minimal, idiomatic Ruby code showing the exact change (KISS/YAGNI; no speculative abstractions).',
+    '3. **Suggested diff** — output a single fenced unified `diff` block (` ```diff `) with `--- a/<path>`, `+++ b/<path>`, `@@` hunk headers matching the excerpt line numbers, `-` removed lines, and `+` added lines. Do NOT output separate Before/After code blocks. Keep changes minimal and idiomatic (KISS/YAGNI; no speculative abstractions).',
     '4. **Verification** — specific RSpec/Minitest cases and command to protect behavior before/after refactoring.',
     '5. **Ignore / false positives** — call out any smell that is a Rails convention and belongs in `.reek.yml` instead of code changes.',
   ].join('\n');
@@ -333,7 +333,7 @@ function renderWorkbench() {
     const modal = document.createElement('div');
     modal.style.cssText = 'position:fixed;inset:0;z-index:1000;background:rgba(1,4,9,.78);display:flex;align-items:center;justify-content:center;padding:20px';
     const style = document.createElement('style');
-    style.textContent = '.ai-md h1,.ai-md h2,.ai-md h3{color:#79c0ff;margin:16px 0 8px;font-family:var(--disp,system-ui)} .ai-md h1{font-size:20px} .ai-md h2{font-size:17px} .ai-md h3{font-size:15px} .ai-md p{margin:8px 0} .ai-md code{background:#0b0f14;padding:2px 6px;border-radius:4px;font-family:var(--mono,monospace);font-size:12px;color:#8cd465} .ai-md pre{background:#0b0f14;border:1px solid #262d37;padding:12px;border-radius:8px;overflow-x:auto;margin:10px 0} .ai-md pre code{background:none;padding:0;color:#e6edf3} .ai-md ul,.ai-md ol{margin:8px 0 8px 20px} .ai-md li{margin:4px 0} .ai-md strong{color:#e3b341} .ai-md hr{border:none;border-top:1px solid #262d37;margin:16px 0}';
+    style.textContent = '.ai-md h1,.ai-md h2,.ai-md h3{color:#79c0ff;margin:16px 0 8px;font-family:var(--disp,system-ui)} .ai-md h1{font-size:20px} .ai-md h2{font-size:17px} .ai-md h3{font-size:15px} .ai-md p{margin:8px 0} .ai-md code{background:#0b0f14;padding:2px 6px;border-radius:4px;font-family:var(--mono,monospace);font-size:12px;color:#8cd465} .ai-md pre{background:#0b0f14;border:1px solid #262d37;padding:12px;border-radius:8px;overflow-x:auto;margin:10px 0} .ai-md pre code{background:none;padding:0;color:#e6edf3;display:block} .ai-md .df-add{background:rgba(63,185,80,.14);color:#7ee787;display:block;padding:0 6px;margin:0 -6px} .ai-md .df-del{background:rgba(248,81,73,.14);color:#ffa198;display:block;padding:0 6px;margin:0 -6px} .ai-md .df-hdr{color:#79c0ff;display:block;padding:0 6px;margin:0 -6px;font-weight:600} .ai-md ul,.ai-md ol{margin:8px 0 8px 20px} .ai-md li{margin:4px 0} .ai-md strong{color:#e3b341} .ai-md hr{border:none;border-top:1px solid #262d37;margin:16px 0}';
     const box = document.createElement('div');
     box.classList.add('ai-md');
     box.style.cssText = 'background:#161b22;color:#e6edf3;border:1px solid #323b48;border-radius:12px;width:min(920px,96vw);max-height:85vh;overflow:auto;padding:24px 28px;font-family:var(--body,system-ui,sans-serif);font-size:14px;line-height:1.65;box-shadow:0 20px 50px rgba(1,4,9,.65)';
@@ -354,6 +354,18 @@ function renderWorkbench() {
     const body = document.createElement('div');
     if (window.marked) body.innerHTML = window.marked.parse(content);
     else body.textContent = content;
+    body.querySelectorAll('pre code.language-diff').forEach((el) => {
+      const lines = (el.textContent || '').split('\\n');
+      el.textContent = '';
+      for (const line of lines) {
+        const span = document.createElement('span');
+        if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) span.className = 'df-hdr';
+        else if (line.startsWith('+')) span.className = 'df-add';
+        else if (line.startsWith('-')) span.className = 'df-del';
+        span.textContent = line + '\\n';
+        el.appendChild(span);
+      }
+    });
     box.append(hdr, body);
     modal.append(style, box);
     modal.onclick = (e) => { if (e.target === modal) modal.remove(); };

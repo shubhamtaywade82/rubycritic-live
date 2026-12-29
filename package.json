@@ -4,11 +4,12 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "build": "vite build",
     "dev": "node --watch server/index.js",
     "dev:server": "node --watch server/index.js",
-    "build": "vite build",
+    "rubycritic": "node scripts/run-rubycritic.js",
     "start": "node server/index.js",
-    "rubycritic": "node scripts/run-rubycritic.js"
+    "test": "node --test"
   },
   "dependencies": {
     "@fastify/cors": "^9.0.1",

@@ -24,15 +24,17 @@ function shortHash(input) {
   return (h1.toString(16) + h2.toString(16)).slice(0, 8);
 }
 
-function mapReport(report) {
+export function mapReport(report) {
   const mods = Array.isArray(report?.analysed_modules) ? report.analysed_modules : [];
   const files = mods.map((m) => {
     const rating = m.rating || 'C';
     const flog = m.complexity || 0;
     const churn = m.churn || 0;
+    const duplication = m.duplication || 0;
     const smellCount = (m.smells || []).length;
     const methods = m.methods_count || 0;
-    return [m.path, RATING_SCORE[rating] || 60, flog, flog, smellCount, churn, 0, methods, false, rating];
+    // Prism cyclomatic is not part of a RubyCritic report; keep it separate (0 = not measured here).
+    return [m.path, RATING_SCORE[rating] || 60, flog, 0, smellCount, churn, 0, methods, false, rating, duplication];
   });
 
   const smells = [];
@@ -43,6 +45,7 @@ function mapReport(report) {
     if (smells.length >= MAX_SMELLS) break;
     const fileId = shortHash(String(mod.path || ''));
     for (const s of mod.smells || []) {
+      if (smells.length >= MAX_SMELLS) break;
       const type = s.type || 'Smell';
       const loc = (s.locations && s.locations[0]) || {};
       const method = (s.context || type).split('::').pop();
@@ -74,7 +77,10 @@ export function buildSeedData(report, options = {}) {
   const reportDir = options.reportDir || '~/.rfe-live/reports/current';
   const { files, smells, smellTypes } = mapReport(safeReport);
   const today = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-  const trend = [[today, score]];
+  const rawHistory = Array.isArray(options.history) ? options.history : [];
+  const trend = rawHistory.length > 0
+    ? rawHistory.map((h) => ({ date: h.date || today, score: Number(h.score) || 0, commit: h.commit || 'live' }))
+    : [{ date: today, score, commit: 'live' }];
 
   return `
 const RATING_COLORS = { A:'#3fb950', B:'#8cd465', C:'#e3b341', D:'#db6d28', E:'#f85149', F:'#da3633' };
@@ -82,7 +88,7 @@ function ratingOf(score){ for (const [t, r] of [[90,'A'],[75,'B'],[60,'C'],[45,'
 const REPO = { name:${safeJson(repoName)}, branch:'main', rev:'HEAD', baselineRev:'HEAD', baselineDate:'' };
 const PROVIDER = { name:'rubycritic', version:${safeJson(version)}, ruby:'', reek:'-', flay:'-', flog:'-', durationMs:0, exitCode:0, reportDir:${safeJson(reportDir)} };
 const CURRENT_SCORE = ${score}, BASELINE_SCORE = ${score};
-const FILES = ${safeJson(files)}.map(a => ({ path:a[0], score:a[1], flog:a[2], cyc:a[3], smellCount:a[4], churn:a[5], loc:a[6], methods:a[7], changed:a[8], prevRating:a[9], rating:ratingOf(a[1]), id:hashHex(a[0]).slice(0,8) }));
+const FILES = ${safeJson(files)}.map(a => ({ path:a[0], score:a[1], flog:a[2], cyc:a[3], smellCount:a[4], churn:a[5], loc:a[6], methods:a[7], changed:a[8], prevRating:a[9], dup:a[10] || 0, rating:ratingOf(a[1]), id:hashHex(a[0]).slice(0,8) }));
 const fileByPath = {}; FILES.forEach(f => fileByPath[f.path] = f);
 const shortName = p => p.split('/').pop();
 const baseName = p => shortName(p).replace('.rb','');
@@ -111,8 +117,8 @@ const SEV_COLORS = { high:'#f85149', medium:'#d29922', low:'#58a6ff' };
 const CLUSTERS = [];
 const TOTAL_DUP_MASS = 0;
 function clustersOf(path){ return []; }
-function dupMassOf(path){ return 0; }
-const TREND = ${safeJson(trend)}.map((t, i) => ({ date:t[0], score:t[1], commit:'live', baseline:i === 0 }));
+function dupMassOf(path){ return fileByPath[path]?.dup || 0; }
+const TREND = ${safeJson(trend)}.map((t, i) => ({ date:t.date, score:t.score, commit:t.commit, baseline:i === 0 }));
 const NATIVE_SEED = [];
 `;
 }

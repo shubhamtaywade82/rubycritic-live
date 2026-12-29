@@ -13,13 +13,12 @@ cd /home/nemesis/projects/ai-agents/rubycritic-live
 npm install
 # point at a Rails project:
 PROJECT_ROOT=/home/nemesis/projects/indian-trading/algo-scalper npm run dev
-# open http://localhost:5173
+# open http://localhost:4310  (live workbench, auto-refreshes on file changes)
 ```
 
 ## Run (production)
 
 ```bash
-npm run build
 PROJECT_ROOT=/home/nemesis/projects/indian-trading/algo-scalper npm start
 # open http://localhost:4310
 ```

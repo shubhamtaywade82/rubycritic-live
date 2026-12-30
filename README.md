@@ -75,6 +75,17 @@ Copy `.env.example` to `.env` and adjust. Loaded automatically when present.
 - `POST /api/ai-review/cancel` — cancel the running AI review (partial results are returned)
 - `WS /ws` — streams report/status updates plus AI review progress events
 
+## CI gate
+
+`bin/rubycritic-live-gate.js` runs RubyCritic once and either records an identity baseline or fails when a smell is new. It needs `rubycritic` on `PATH` (or `--rubycritic <bin>`) and no running server.
+
+    node bin/rubycritic-live-gate.js baseline --project . --baseline .rubycritic/baseline.json
+    node bin/rubycritic-live-gate.js check    --project . --baseline .rubycritic/baseline.json
+
+Targets default to `app` and `lib` (those that exist); override with `--targets app,lib`. Exit codes: `0` pass, `1` new smells (the JSON lists them), `2` error. A missing or fingerprint-only baseline, a RubyCritic failure, and a RubyCritic version that differs from the one the baseline was recorded with all exit `2`, so a broken or stale gate never passes. Thresholds come from the `QUALITY_GATE_*` variables.
+
+Pin the RubyCritic version in CI: smell messages can change between versions, and a change needs a new baseline.
+
 ## Tests
 
 ```bash

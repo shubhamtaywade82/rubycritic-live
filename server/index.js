@@ -309,7 +309,7 @@ export async function createServer(options = {}) {
     const excludeBaseline = req.query?.newOnly === '1' || req.query?.excludeBaseline === '1';
     const sarif = buildSarif(lastReport, {
       toolVersion: options.toolVersion || '0.1.0',
-      ...(baseline ? { baselineFingerprints: baselineFingerprintSet(baseline) } : {}),
+      ...(baseline ? { baselineFingerprints: baselineFingerprintSet(baseline), baselineIdentityCounts: baseline.identityCounts } : {}),
       excludeBaseline,
     });
     reply.type('application/sarif+json; charset=utf-8');

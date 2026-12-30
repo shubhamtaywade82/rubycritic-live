@@ -1,8 +1,8 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { collectReportFindings } from './quality.js';
+import { collectReportFindings, identityCounts, isCounts } from './quality.js';
 
-export const BASELINE_VERSION = 1;
+export const BASELINE_VERSION = 2;
 
 export function baselineFilePath(reportsBase) {
   return path.join(reportsBase, 'baseline.json');
@@ -16,6 +16,7 @@ export function buildBaseline(report, options = {}) {
     score: state.score,
     totalSmells: state.totalSmells,
     maxComplexity: state.maxComplexity,
+    identityCounts: identityCounts(report),
     smellFingerprints: [...state.smellFingerprints.keys()].sort(),
     complexityByFile: state.complexityByFile,
   };
@@ -29,6 +30,7 @@ export function baselineSummary(baseline) {
     score: Number(baseline.score) || 0,
     totalSmells: Number(baseline.totalSmells) || 0,
     maxComplexity: Number(baseline.maxComplexity) || 0,
+    mode: isCounts(baseline.identityCounts) ? 'identity' : 'fingerprint',
     fingerprintCount: Array.isArray(baseline.smellFingerprints) ? baseline.smellFingerprints.length : 0,
     trackedFiles: baseline.complexityByFile && typeof baseline.complexityByFile === 'object'
       ? Object.keys(baseline.complexityByFile).length

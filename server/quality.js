@@ -39,6 +39,44 @@ export function smellFingerprint(smell, fallbackPath = '') {
   return shortHash(`${type}|${file}|${context}|${message}`);
 }
 
+/**
+ * Numbers in RubyCritic messages are metrics ("has a flog score of 26", "has approx 11 statements") and
+ * change with every edit. Quoted names ("has the variable name 'x1'") identify the finding and are kept.
+ */
+function metricFreeMessage(message) {
+  return String(message || '')
+    .split(/('[^']*')/)
+    .map((part, i) => (i % 2 === 1 ? part : part.replace(/\d+(?:\.\d+)?/g, '#')))
+    .join('');
+}
+
+/**
+ * Identity used by the ratchet: type, file, method context and the metric-free message. A raw message
+ * key reads a metric-only change as one smell removed and one added. Dropping the message entirely
+ * merges different findings in one method, such as two uncommunicative variable names.
+ */
+export function smellIdentity(smell, fallbackPath = '') {
+  const type = String(smell?.type || 'Smell');
+  const file = normalizePath(smell?.locations?.[0]?.path || fallbackPath);
+  return JSON.stringify([type, file, String(smell?.context || ''), metricFreeMessage(smell?.message)]);
+}
+
+/** Occurrences per identity. Duplicate identities are counted, not collapsed. */
+export function identityCounts(report) {
+  const counts = {};
+  for (const mod of modulesOf(report)) {
+    for (const smell of mod.smells || []) {
+      const identity = smellIdentity(smell, mod.path);
+      counts[identity] = (counts[identity] || 0) + 1;
+    }
+  }
+  return counts;
+}
+
+export function isCounts(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 export const DEFAULT_THRESHOLDS = Object.freeze({
   minScore: 70,
   maxSmells: 500,
@@ -162,9 +200,52 @@ function absoluteGate(report, thresholds) {
   };
 }
 
+function ratchetByFingerprint(state, baseline) {
+  const baseFingerprints = new Set(Array.isArray(baseline.smellFingerprints) ? baseline.smellFingerprints : []);
+  const newSmells = [];
+  for (const [fp, detail] of state.smellFingerprints) {
+    if (!baseFingerprints.has(fp)) newSmells.push(detail);
+  }
+  let resolvedSmellCount = 0;
+  for (const fp of baseFingerprints) {
+    if (!state.smellFingerprints.has(fp)) resolvedSmellCount += 1;
+  }
+  return { newSmells, resolvedSmellCount };
+}
+
+function identityDetail(smell, modPath) {
+  return {
+    type: smell.type || 'Smell',
+    path: normalizePath(smell.locations?.[0]?.path || modPath),
+    line: Number(smell.locations?.[0]?.line) || null,
+    context: smell.context || '',
+    message: smell.message || '',
+  };
+}
+
+function ratchetByIdentity(report, baseCounts) {
+  const seen = new Map();
+  const newSmells = [];
+  for (const mod of modulesOf(report)) {
+    for (const smell of mod.smells || []) {
+      const identity = smellIdentity(smell, mod.path);
+      const ordinal = (seen.get(identity) || 0) + 1;
+      seen.set(identity, ordinal);
+      if (ordinal > (Number(baseCounts[identity]) || 0)) newSmells.push(identityDetail(smell, mod.path));
+    }
+  }
+  let resolvedSmellCount = 0;
+  for (const [identity, count] of Object.entries(baseCounts)) {
+    resolvedSmellCount += Math.max(0, (Number(count) || 0) - (seen.get(identity) || 0));
+  }
+  return { newSmells, resolvedSmellCount };
+}
+
 /**
  * Absolute gate by default. When a baseline snapshot is provided, the gate
- * ratchets: pre-existing debt is accepted and only regressions fail.
+ * ratchets: pre-existing debt is accepted and only regressions fail. A baseline
+ * with identity counts matches smells by type, file and method; a fingerprint-only
+ * baseline keeps matching by fingerprint until it is saved again.
  */
 export function buildGate(report, thresholds = DEFAULT_THRESHOLDS, options = {}) {
   const absolute = absoluteGate(report, thresholds);
@@ -174,21 +255,15 @@ export function buildGate(report, thresholds = DEFAULT_THRESHOLDS, options = {})
   }
 
   const state = collectReportFindings(report);
-  const baseFingerprints = new Set(Array.isArray(baseline.smellFingerprints) ? baseline.smellFingerprints : []);
+  const identityMode = isCounts(baseline.identityCounts);
+  const { newSmells, resolvedSmellCount } = identityMode
+    ? ratchetByIdentity(report, baseline.identityCounts)
+    : ratchetByFingerprint(state, baseline);
   const baseComplexity = baseline.complexityByFile && typeof baseline.complexityByFile === 'object'
     ? baseline.complexityByFile
     : {};
   const baseScore = Number(baseline.score) || 0;
   const baseMaxComplexity = Number(baseline.maxComplexity) || 0;
-
-  const newSmells = [];
-  for (const [fp, detail] of state.smellFingerprints) {
-    if (!baseFingerprints.has(fp)) newSmells.push(detail);
-  }
-  let resolvedSmellCount = 0;
-  for (const fp of baseFingerprints) {
-    if (!state.smellFingerprints.has(fp)) resolvedSmellCount += 1;
-  }
 
   const newComplexityFiles = [];
   for (const [file, complexity] of Object.entries(state.complexityByFile)) {
@@ -253,6 +328,7 @@ export function buildGate(report, thresholds = DEFAULT_THRESHOLDS, options = {})
     violations,
     baseline: {
       active: true,
+      mode: identityMode ? 'identity' : 'fingerprint',
       createdAt: baseline.createdAt || null,
       score: baseScore,
       totalSmells: Number(baseline.totalSmells) || 0,
@@ -276,21 +352,40 @@ function sarifLevel(type) {
   return 'warning';
 }
 
-export function buildSarif(report, options = {}) {
-  const mods = modulesOf(report);
-  const ruleTypes = new Map();
-  const results = [];
-  const baselineSet = options.baselineFingerprints instanceof Set
+/**
+ * Returns a predicate `(smell, mod) => boolean` for "is this smell in the baseline", or null when no
+ * baseline is given. Identity counts win when present: an occurrence is baselined while its ordinal
+ * within the identity is within the recorded count. Otherwise the fingerprint set is used.
+ */
+function baselineMatcher(options) {
+  const counts = isCounts(options.baselineIdentityCounts) ? options.baselineIdentityCounts : null;
+  const fingerprints = options.baselineFingerprints instanceof Set
     ? options.baselineFingerprints
     : Array.isArray(options.baselineFingerprints)
       ? new Set(options.baselineFingerprints)
       : null;
+  if (!counts && !fingerprints) return null;
+  if (!counts) return (smell, mod) => fingerprints.has(smellFingerprint(smell, mod.path));
+  const seen = new Map();
+  return (smell, mod) => {
+    const identity = smellIdentity(smell, mod.path);
+    const ordinal = (seen.get(identity) || 0) + 1;
+    seen.set(identity, ordinal);
+    return ordinal <= (Number(counts[identity]) || 0);
+  };
+}
+
+export function buildSarif(report, options = {}) {
+  const mods = modulesOf(report);
+  const ruleTypes = new Map();
+  const results = [];
+  const isBaselined = baselineMatcher(options);
 
   for (const mod of mods) {
     for (const smell of mod.smells || []) {
       const type = smell.type || 'Smell';
       const fp = smellFingerprint(smell, mod.path);
-      const baselined = Boolean(baselineSet && baselineSet.has(fp));
+      const baselined = Boolean(isBaselined && isBaselined(smell, mod));
       if (options.excludeBaseline && baselined) continue;
       if (!ruleTypes.has(type)) {
         ruleTypes.set(type, {
@@ -312,7 +407,7 @@ export function buildSarif(report, options = {}) {
         score: smell.score ?? null,
         rating: mod.rating || null,
       };
-      if (baselineSet) properties.baselined = baselined;
+      if (isBaselined) properties.baselined = baselined;
       results.push({
         ruleId: type,
         ruleIndex: 0,
@@ -357,7 +452,7 @@ export function buildSarif(report, options = {}) {
           score: scoreOf(report),
           files: mods.length,
           rubycriticVersion: report?.metadata?.rubycritic?.version || null,
-          baselineActive: Boolean(baselineSet),
+          baselineActive: Boolean(isBaselined),
         },
         results,
       },

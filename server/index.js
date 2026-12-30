@@ -20,6 +20,17 @@ import {
   removeBaseline,
   writeBaseline,
 } from './baseline.js';
+import {
+  appendHistory,
+  getAiCacheEntry,
+  getGitFingerprint,
+  hashFileContent,
+  mergeIncrementalReport,
+  readJson,
+  reportPaths,
+  saveAiCacheEntry,
+  writeJsonAtomic,
+} from './store.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -100,8 +111,9 @@ export async function createServer(options = {}) {
   const PROJECT_ROOT = path.resolve(rawProject);
   const PROJECT_NAME = options.projectName || process.env.PROJECT_NAME || path.basename(PROJECT_ROOT);
   const REPORTS_BASE = options.reportsBase || process.env.REPORTS_BASE || path.join(os.homedir(), '.rfe-live', 'reports');
-  const REPORT_DIR = path.join(REPORTS_BASE, 'current');
-  const REPORT_PATH = path.join(REPORT_DIR, 'report.json');
+  const PATHS = reportPaths(REPORTS_BASE, PROJECT_ROOT);
+  const REPORT_DIR = PATHS.dir;
+  const REPORT_PATH = PATHS.latestPath;
   const BASELINE_PATH = options.baselinePath || process.env.BASELINE_PATH || baselineFilePath(REPORTS_BASE);
   const WORKBENCH_PATH = options.workbenchPath || path.join(__dirname, '..', 'workbench.html');
 
@@ -151,13 +163,7 @@ export async function createServer(options = {}) {
   }
 
   function loadReportFromDisk() {
-    if (!existsSync(REPORT_PATH)) return null;
-    try {
-      return JSON.parse(readFileSync(REPORT_PATH, 'utf8'));
-    } catch (err) {
-      app.log.warn('Failed to load cached report.json: ' + err.message);
-      return null;
-    }
+    return readJson(REPORT_PATH, null, (msg) => app.log.warn(msg));
   }
 
   function resolveTargetDirs() {
@@ -168,16 +174,35 @@ export async function createServer(options = {}) {
   let lastReport;
   if (Object.prototype.hasOwnProperty.call(options, 'initialReport')) lastReport = options.initialReport;
   else lastReport = loadReportFromDisk();
-  let lastGeneratedAt = options.generatedAt ?? (lastReport ? new Date().toISOString() : null);
+  let lastMeta = readJson(PATHS.metaPath, null);
+  let history = readJson(PATHS.historyPath, []);
+  if (!Array.isArray(history)) history = [];
+  let lastGeneratedAt = options.generatedAt ?? lastMeta?.generatedAt ?? (lastReport ? new Date().toISOString() : null);
   let running = false;
   let aiRunning = false;
   let aiAbort = null;
   let cachedWorkbench = { key: null, html: null, gzip: null };
   let watcher = null;
   let watchTimer = null;
+  const pendingChanged = new Set();
+  const pendingDeleted = new Set();
 
   function resetWorkbenchCache() {
     cachedWorkbench = { key: null, html: null, gzip: null };
+  }
+
+  function recordCompletedReport(report, mode) {
+    const git = getGitFingerprint(PROJECT_ROOT);
+    const now = new Date().toISOString();
+    const dateLabel = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+    lastReport = report;
+    lastGeneratedAt = now;
+    lastMeta = { generatedAt: now, mode, fingerprint: git?.fingerprint || null, commit: git?.commit || 'HEAD' };
+    writeJsonAtomic(REPORT_PATH, report);
+    writeJsonAtomic(PATHS.metaPath, lastMeta);
+    history = appendHistory(PATHS.historyPath, { date: dateLabel, score: report.score, commit: git?.commit || 'live' });
+    resetWorkbenchCache();
+    broadcast({ type: 'report', report, generatedAt: now, mode });
   }
 
   function buildRubyEnv() {
@@ -192,37 +217,47 @@ export async function createServer(options = {}) {
     return env;
   }
 
-  function handleRunExit(code, stderr, stdout) {
-    app.log.info('rubycritic exit code: ' + code);
+  function handleRunExit(code, stderr, stdout, context) {
+    app.log.info(`rubycritic (${context.mode}) exit code: ${code}`);
     if (stdout) app.log.info('stdout: ' + stdout.slice(0, 300));
     if (stderr) app.log.warn('stderr: ' + stderr.slice(0, 500));
     running = false;
-    if (code !== 0 || !existsSync(REPORT_PATH)) {
+    if (code !== 0 || !existsSync(context.outputReportPath)) {
       broadcast({ type: 'error', message: `rubycritic failed (exit ${code}): ${stderr.slice(0, 500)}` });
-      return;
+    } else {
+      try {
+        const parsed = JSON.parse(readFileSync(context.outputReportPath, 'utf8'));
+        const next = context.mode === 'incremental' && lastReport
+          ? mergeIncrementalReport(lastReport, parsed, context.removed)
+          : parsed;
+        recordCompletedReport(next, context.mode);
+      } catch (err) {
+        broadcast({ type: 'error', message: 'Failed to parse report.json: ' + err.message });
+      }
     }
-    try {
-      lastReport = JSON.parse(readFileSync(REPORT_PATH, 'utf8'));
-      lastGeneratedAt = new Date().toISOString();
-      resetWorkbenchCache();
-      broadcast({ type: 'report', report: lastReport, generatedAt: lastGeneratedAt });
-    } catch (err) {
-      broadcast({ type: 'error', message: 'Failed to parse report.json: ' + err.message });
+    if (pendingChanged.size > 0 || pendingDeleted.size > 0) {
+      clearTimeout(watchTimer);
+      watchTimer = setTimeout(runPendingIncremental, 500);
     }
   }
 
-  function runRubycritic() {
+  function runRubycritic(runOpts = {}) {
     if (running) return false;
+    const mode = runOpts.mode || 'full';
+    const isIncremental = mode === 'incremental' && Array.isArray(runOpts.files);
+    const outDir = isIncremental ? PATHS.incrementalDir : REPORT_DIR;
+    mkdirSync(outDir, { recursive: true });
+    const args = [RUBYCRITIC_BIN];
+    if (mode === 'ci') args.push('--mode-ci', runOpts.baseBranch || 'main');
+    args.push(...(isIncremental ? runOpts.files : resolveTargetDirs()));
+    args.push('-f', 'json', '--no-browser', '--path', outDir);
+
     running = true;
     let settled = false;
-    broadcast({ type: 'status', status: 'running' });
+    broadcast({ type: 'status', status: 'running', mode });
+    const context = { mode, outputReportPath: path.join(outDir, 'report.json'), removed: runOpts.removed || [] };
 
-    const child = spawn(RUBY_BIN, [RUBYCRITIC_BIN, ...resolveTargetDirs(), '-f', 'json', '--no-browser', '--path', REPORT_DIR], {
-      cwd: PROJECT_ROOT,
-      env: buildRubyEnv(),
-      timeout: 300000,
-    });
-
+    const child = spawn(RUBY_BIN, args, { cwd: PROJECT_ROOT, env: buildRubyEnv(), timeout: 300000 });
     let stderr = '';
     let stdout = '';
     child.stdout.on('data', (d) => { stdout += d.toString(); });
@@ -237,9 +272,24 @@ export async function createServer(options = {}) {
     child.on('close', (code) => {
       if (settled) return;
       settled = true;
-      handleRunExit(code, stderr, stdout);
+      handleRunExit(code, stderr, stdout, context);
     });
     return true;
+  }
+
+  function runPendingIncremental() {
+    if (running) return;
+    const changed = [...pendingChanged].filter((p) => existsSync(path.join(PROJECT_ROOT, p)));
+    const removed = [...pendingDeleted];
+    pendingChanged.clear();
+    pendingDeleted.clear();
+    if (changed.length === 0 && removed.length === 0) return;
+    if (!lastReport) { runRubycritic({ mode: 'full' }); return; }
+    if (changed.length === 0 && removed.length > 0) {
+      recordCompletedReport(mergeIncrementalReport(lastReport, null, removed), 'incremental');
+      return;
+    }
+    runRubycritic({ mode: 'incremental', files: changed, removed });
   }
 
   function loadBaseline() {
@@ -254,7 +304,10 @@ export async function createServer(options = {}) {
     hasReport: Boolean(lastReport),
     hasBaseline: Boolean(loadBaseline()),
     generatedAt: lastGeneratedAt,
+    lastMode: lastMeta?.mode || null,
+    historyCount: history.length,
     projectRoot: PROJECT_ROOT,
+    cacheDir: REPORT_DIR,
   }));
 
   app.get('/api/report', async (req, reply) => {
@@ -263,7 +316,12 @@ export async function createServer(options = {}) {
     return lastReport;
   });
 
-  app.post('/api/run', async () => ({ started: runRubycritic(), running }));
+  app.post('/api/run', async (req) => {
+    pendingChanged.clear();
+    pendingDeleted.clear();
+    const mode = req.query?.mode === 'ci' ? 'ci' : 'full';
+    return { started: runRubycritic({ mode }), running, mode };
+  });
 
   app.get('/api/baseline', async (req, reply) => {
     const baseline = loadBaseline();
@@ -386,6 +444,12 @@ export async function createServer(options = {}) {
     const mods = Array.isArray(lastReport.analysed_modules) ? lastReport.analysed_modules : [];
     const mod = mods.find((m) => m.path === filePath);
     if (!mod) return reply.code(404).send({ error: 'file not found in report' });
+    const contentHash = hashFileContent(PROJECT_ROOT, filePath);
+    const cacheKey = contentHash ? `${filePath}:${contentHash}:${OPENCODE_MODEL}` : null;
+    if (cacheKey && req.query?.fresh !== '1') {
+      const cached = getAiCacheEntry(PATHS.aiCachePath, cacheKey);
+      if (cached?.review) return { model: OPENCODE_MODEL, path: filePath, review: cached.review, cached: true };
+    }
 
     aiRunning = true;
     const controller = new AbortController();
@@ -401,7 +465,8 @@ export async function createServer(options = {}) {
       });
       if (res.cancelled) return { model: OPENCODE_MODEL, path: filePath, cancelled: true, review: 'Review cancelled.' };
       if (!res.ok) return reply.code(500).send({ error: 'AI fix plan failed: ' + res.error });
-      return { model: OPENCODE_MODEL, path: filePath, review: res.text };
+      if (cacheKey) saveAiCacheEntry(PATHS.aiCachePath, cacheKey, { review: res.text });
+      return { model: OPENCODE_MODEL, path: filePath, review: res.text, cached: false };
     } finally {
       aiRunning = false;
       if (aiAbort === controller) aiAbort = null;
@@ -424,7 +489,7 @@ export async function createServer(options = {}) {
     if (cachedWorkbench.key === key && cachedWorkbench.html) return cachedWorkbench;
     let html = readFileSync(WORKBENCH_PATH, 'utf8');
     if (lastReport) {
-      const seed = buildSeedData(lastReport, { repoName: PROJECT_NAME, reportDir: REPORT_DIR });
+      const seed = buildSeedData(lastReport, { repoName: PROJECT_NAME, reportDir: REPORT_DIR, history });
       const start = html.indexOf(SEED_START);
       const end = html.indexOf(SEED_END);
       if (start >= 0 && end > start) {
@@ -477,16 +542,28 @@ export async function createServer(options = {}) {
 
   async function start() {
     await app.listen({ port: PORT, host: '127.0.0.1' });
-    app.log.info(`rubycritic-live on http://127.0.0.1:${PORT}`);
+    app.log.info(`rubycritic-live on http://127.0.0.1:${PORT} (cache: ${REPORT_DIR})`);
     if (options.watch !== false) {
       const watchPaths = resolveTargetDirs().map((d) => path.join(PROJECT_ROOT, d));
       watcher = chokidar.watch(watchPaths, { ignored: /(node_modules|\.git|tmp\/rubycritic)/, ignoreInitial: true });
-      watcher.on('all', () => {
+      watcher.on('all', (event, filePath) => {
+        if (path.extname(filePath) !== '.rb') return;
+        const rel = path.relative(PROJECT_ROOT, filePath);
+        if (!rel || rel.startsWith('..')) return;
+        if (event === 'unlink') { pendingChanged.delete(rel); pendingDeleted.add(rel); }
+        else { pendingDeleted.delete(rel); pendingChanged.add(rel); }
         clearTimeout(watchTimer);
-        watchTimer = setTimeout(runRubycritic, 1500);
+        watchTimer = setTimeout(runPendingIncremental, 1500);
       });
     }
-    if (options.autoRun !== false) runRubycritic();
+    if (options.autoRun !== false) {
+      const git = getGitFingerprint(PROJECT_ROOT);
+      if (lastReport && git && lastMeta?.fingerprint === git.fingerprint) {
+        app.log.info('Cached report matches current git state; skipping startup scan.');
+      } else {
+        runRubycritic({ mode: 'full' });
+      }
+    }
     return app;
   }
 

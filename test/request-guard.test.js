@@ -133,8 +133,22 @@ test('a text/plain body is refused on a state-changing route, even with no Origi
 test('a foreign Host is refused on every route, so a rebound page cannot read the report', async (t) => {
   const { app } = await makeServer(t);
   const foreign = { host: 'attacker.example:4310' };
-  assert.equal((await app.inject({ method: 'GET', url: '/api/report', headers: foreign })).statusCode, 403);
-  assert.equal((await app.inject({ method: 'GET', url: '/healthz', headers: foreign })).statusCode, 403);
+  const routes = [
+    ['GET', '/'],
+    ['GET', '/healthz'],
+    ['GET', '/api/status'],
+    ['GET', '/api/report'],
+    ['GET', '/api/baseline'],
+    ['GET', '/api/gate'],
+    ['GET', '/api/sarif'],
+    ['POST', '/api/baseline'],
+    ['DELETE', '/api/baseline'],
+    ['POST', '/api/ai-review/cancel'],
+  ];
+  for (const [method, url] of routes) {
+    const res = await app.inject({ method, url, headers: foreign });
+    assert.equal(res.statusCode, 403, `${method} ${url} must be refused for a foreign Host`);
+  }
 });
 
 test('same-origin, Vite dev and non-browser requests still work', async (t) => {

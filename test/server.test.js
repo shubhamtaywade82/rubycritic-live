@@ -5,6 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { createServer, parseCliArgs } from '../server/index.js';
 
+// The local host, as a browser sends it. The server refuses any other Host.
+const LOCAL = { host: '127.0.0.1:4310' };
+
 function makeFixture() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-server-'));
   const projectRoot = path.join(tmp, 'project');
@@ -77,7 +80,7 @@ test('API serves status, report, gate, SARIF and rendered workbench', async (t) 
     fs.rmSync(fixture.tmp, { recursive: true, force: true });
   });
 
-  const status = await server.app.inject({ method: 'GET', url: '/api/status' });
+  const status = await server.app.inject({ headers: LOCAL, method: 'GET', url: '/api/status' });
   assert.equal(status.statusCode, 200);
   assert.equal(status.json().hasReport, true);
   assert.equal(status.json().hasBaseline, false);
@@ -87,30 +90,30 @@ test('API serves status, report, gate, SARIF and rendered workbench', async (t) 
   assert.equal(status.headers['x-frame-options'], 'DENY');
   assert.equal(status.headers['referrer-policy'], 'no-referrer');
 
-  const health = await server.app.inject({ method: 'GET', url: '/healthz' });
+  const health = await server.app.inject({ headers: LOCAL, method: 'GET', url: '/healthz' });
   assert.equal(health.statusCode, 200);
   assert.deepEqual(health.json(), { ok: true, hasReport: true, running: false, aiRunning: false });
 
-  const report = await server.app.inject({ method: 'GET', url: '/api/report' });
+  const report = await server.app.inject({ headers: LOCAL, method: 'GET', url: '/api/report' });
   assert.equal(report.statusCode, 200);
   assert.equal(report.json().score, 58.7);
 
-  const gateFail = await server.app.inject({ method: 'GET', url: '/api/gate' });
+  const gateFail = await server.app.inject({ headers: LOCAL, method: 'GET', url: '/api/gate' });
   assert.equal(gateFail.statusCode, 200);
   assert.equal(gateFail.json().pass, false);
   assert.deepEqual(gateFail.json().violations.map((v) => v.id), ['score', 'complexity']);
 
-  const gatePass = await server.app.inject({ method: 'GET', url: '/api/gate?minScore=10&maxSmells=10&maxComplexity=100' });
+  const gatePass = await server.app.inject({ headers: LOCAL, method: 'GET', url: '/api/gate?minScore=10&maxSmells=10&maxComplexity=100' });
   assert.equal(gatePass.json().pass, true);
 
-  const sarif = await server.app.inject({ method: 'GET', url: '/api/sarif?download=1' });
+  const sarif = await server.app.inject({ headers: LOCAL, method: 'GET', url: '/api/sarif?download=1' });
   assert.equal(sarif.statusCode, 200);
   assert.match(String(sarif.headers['content-type']), /application\/sarif\+json/);
   assert.match(String(sarif.headers['content-disposition']), /attachment; filename="rubycritic-report\.sarif"/);
   assert.equal(sarif.json().version, '2.1.0');
   assert.equal(sarif.json().runs[0].results.length, 3);
 
-  const home = await server.app.inject({ method: 'GET', url: '/' });
+  const home = await server.app.inject({ headers: LOCAL, method: 'GET', url: '/' });
   assert.equal(home.statusCode, 200);
   assert.match(home.body, /CURRENT_SCORE = 58\.7/);
   assert.match(home.body, /fixture-app/);
@@ -132,7 +135,7 @@ test('AI review endpoints generate plans, validate paths, and report status', as
     fs.rmSync(fixture.tmp, { recursive: true, force: true });
   });
 
-  const review = await server.app.inject({ method: 'POST', url: '/api/ai-review?limit=1' });
+  const review = await server.app.inject({ headers: LOCAL, method: 'POST', url: '/api/ai-review?limit=1' });
   assert.equal(review.statusCode, 200);
   const body = review.json();
   assert.equal(body.model, 'opencode-go/test-model');
@@ -145,17 +148,17 @@ test('AI review endpoints generate plans, validate paths, and report status', as
   assert.equal(calls[0].opts.model, 'opencode-go/test-model');
   assert.ok(calls[0].opts.signal instanceof AbortSignal);
 
-  const fileReview = await server.app.inject({ method: 'POST', url: '/api/ai-review/file?path=app%2Fservices%2Fbeta.rb' });
+  const fileReview = await server.app.inject({ headers: LOCAL, method: 'POST', url: '/api/ai-review/file?path=app%2Fservices%2Fbeta.rb' });
   assert.equal(fileReview.statusCode, 200);
   assert.equal(fileReview.json().path, 'app/services/beta.rb');
   assert.match(fileReview.json().review, /### Fix/);
 
-  const missing = await server.app.inject({ method: 'POST', url: '/api/ai-review/file' });
+  const missing = await server.app.inject({ headers: LOCAL, method: 'POST', url: '/api/ai-review/file' });
   assert.equal(missing.statusCode, 400);
-  const unknown = await server.app.inject({ method: 'POST', url: '/api/ai-review/file?path=nope.rb' });
+  const unknown = await server.app.inject({ headers: LOCAL, method: 'POST', url: '/api/ai-review/file?path=nope.rb' });
   assert.equal(unknown.statusCode, 404);
 
-  const cancelIdle = await server.app.inject({ method: 'POST', url: '/api/ai-review/cancel' });
+  const cancelIdle = await server.app.inject({ headers: LOCAL, method: 'POST', url: '/api/ai-review/cancel' });
   assert.deepEqual(cancelIdle.json(), { cancelled: false });
 });
 
@@ -174,12 +177,12 @@ test('AI review cancel aborts the active run and returns partial results', async
     fs.rmSync(fixture.tmp, { recursive: true, force: true });
   });
 
-  const pending = server.app.inject({ method: 'POST', url: '/api/ai-review?limit=2' });
+  const pending = server.app.inject({ headers: LOCAL, method: 'POST', url: '/api/ai-review?limit=2' });
   await started;
-  const during = await server.app.inject({ method: 'GET', url: '/api/status' });
+  const during = await server.app.inject({ headers: LOCAL, method: 'GET', url: '/api/status' });
   assert.equal(during.json().aiRunning, true);
 
-  const cancel = await server.app.inject({ method: 'POST', url: '/api/ai-review/cancel' });
+  const cancel = await server.app.inject({ headers: LOCAL, method: 'POST', url: '/api/ai-review/cancel' });
   assert.deepEqual(cancel.json(), { cancelled: true });
 
   const res = await pending;
@@ -187,7 +190,7 @@ test('AI review cancel aborts the active run and returns partial results', async
   assert.equal(res.json().cancelled, true);
   assert.match(res.json().review, /Review cancelled after 0 of 2 files/);
 
-  const after = await server.app.inject({ method: 'GET', url: '/api/status' });
+  const after = await server.app.inject({ headers: LOCAL, method: 'GET', url: '/api/status' });
   assert.equal(after.json().aiRunning, false);
 });
 
@@ -199,44 +202,44 @@ test('baseline endpoints persist a baseline and ratchet the gate and SARIF', asy
     fs.rmSync(fixture.tmp, { recursive: true, force: true });
   });
 
-  const missing = await server.app.inject({ method: 'GET', url: '/api/baseline' });
+  const missing = await server.app.inject({ headers: LOCAL, method: 'GET', url: '/api/baseline' });
   assert.equal(missing.statusCode, 404);
-  const noBaselineGate = await server.app.inject({ method: 'GET', url: '/api/gate' });
+  const noBaselineGate = await server.app.inject({ headers: LOCAL, method: 'GET', url: '/api/gate' });
   assert.equal(noBaselineGate.json().pass, false);
   assert.equal(noBaselineGate.json().baseline.active, false);
 
-  const saved = await server.app.inject({ method: 'POST', url: '/api/baseline' });
+  const saved = await server.app.inject({ headers: LOCAL, method: 'POST', url: '/api/baseline' });
   assert.equal(saved.statusCode, 200);
   assert.equal(saved.json().ok, true);
   assert.equal(saved.json().baseline.totalSmells, 3);
   assert.equal(saved.json().baseline.fingerprintCount, 3);
 
-  const status = await server.app.inject({ method: 'GET', url: '/api/status' });
+  const status = await server.app.inject({ headers: LOCAL, method: 'GET', url: '/api/status' });
   assert.equal(status.json().hasBaseline, true);
 
-  const fetched = await server.app.inject({ method: 'GET', url: '/api/baseline' });
+  const fetched = await server.app.inject({ headers: LOCAL, method: 'GET', url: '/api/baseline' });
   assert.equal(fetched.statusCode, 200);
   assert.equal(fetched.json().score, 58.7);
   assert.equal(fetched.json().totalSmells, 3);
 
-  const ratcheted = await server.app.inject({ method: 'GET', url: '/api/gate' });
+  const ratcheted = await server.app.inject({ headers: LOCAL, method: 'GET', url: '/api/gate' });
   assert.equal(ratcheted.json().pass, true);
   assert.equal(ratcheted.json().baseline.active, true);
   assert.equal(ratcheted.json().baseline.newSmellCount, 0);
 
-  const absolute = await server.app.inject({ method: 'GET', url: '/api/gate?useBaseline=0' });
+  const absolute = await server.app.inject({ headers: LOCAL, method: 'GET', url: '/api/gate?useBaseline=0' });
   assert.equal(absolute.json().pass, false);
   assert.equal(absolute.json().baseline.active, false);
 
-  const annotated = await server.app.inject({ method: 'GET', url: '/api/sarif' });
+  const annotated = await server.app.inject({ headers: LOCAL, method: 'GET', url: '/api/sarif' });
   assert.equal(annotated.json().runs[0].properties.baselineActive, true);
   assert.ok(annotated.json().runs[0].results.every((r) => r.properties.baselined === true));
-  const newOnly = await server.app.inject({ method: 'GET', url: '/api/sarif?newOnly=1' });
+  const newOnly = await server.app.inject({ headers: LOCAL, method: 'GET', url: '/api/sarif?newOnly=1' });
   assert.equal(newOnly.json().runs[0].results.length, 0);
 
-  const removed = await server.app.inject({ method: 'DELETE', url: '/api/baseline' });
+  const removed = await server.app.inject({ headers: LOCAL, method: 'DELETE', url: '/api/baseline' });
   assert.deepEqual(removed.json(), { removed: true });
-  const afterRemove = await server.app.inject({ method: 'GET', url: '/api/status' });
+  const afterRemove = await server.app.inject({ headers: LOCAL, method: 'GET', url: '/api/status' });
   assert.equal(afterRemove.json().hasBaseline, false);
 });
 
@@ -249,13 +252,13 @@ test('API returns 404 for report-backed endpoints when no report exists', async 
   });
 
   for (const url of ['/api/report', '/api/gate', '/api/sarif']) {
-    const res = await server.app.inject({ method: 'GET', url });
+    const res = await server.app.inject({ headers: LOCAL, method: 'GET', url });
     assert.equal(res.statusCode, 404, url);
   }
-  const noBaseline = await server.app.inject({ method: 'POST', url: '/api/baseline' });
+  const noBaseline = await server.app.inject({ headers: LOCAL, method: 'POST', url: '/api/baseline' });
   assert.equal(noBaseline.statusCode, 404);
-  const ai = await server.app.inject({ method: 'POST', url: '/api/ai-review' });
+  const ai = await server.app.inject({ headers: LOCAL, method: 'POST', url: '/api/ai-review' });
   assert.equal(ai.statusCode, 404);
-  const status = await server.app.inject({ method: 'GET', url: '/api/status' });
+  const status = await server.app.inject({ headers: LOCAL, method: 'GET', url: '/api/status' });
   assert.equal(status.json().hasReport, false);
 });

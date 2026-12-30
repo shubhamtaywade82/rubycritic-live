@@ -1,6 +1,7 @@
 import Fastify from 'fastify';
 import fastifyWs from '@fastify/websocket';
 import fastifyCors from '@fastify/cors';
+import { bodyTypeRefused, hostRefused, MUTATING_METHODS, originRefused } from './request-guard.js';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
@@ -121,6 +122,12 @@ export async function createServer(options = {}) {
     'http://127.0.0.1:5173',
     'http://localhost:5173',
   ]);
+  const ALLOWED_HOSTS = new Set([
+    `127.0.0.1:${PORT}`,
+    `localhost:${PORT}`,
+    '127.0.0.1:5173',
+    'localhost:5173',
+  ]);
 
   await app.register(fastifyCors, {
     origin: (origin, cb) => {
@@ -129,6 +136,14 @@ export async function createServer(options = {}) {
     },
   });
   await app.register(fastifyWs);
+  // CORS does not stop a simple cross-origin request from running a handler, so the guard refuses it here.
+  app.addHook('onRequest', async (req, reply) => {
+    if (hostRefused(req.headers, ALLOWED_HOSTS)) return reply.code(403).send({ error: 'forbidden host' });
+    if (!MUTATING_METHODS.has(req.method)) return undefined;
+    if (originRefused(req.headers, ALLOWED_ORIGINS)) return reply.code(403).send({ error: 'forbidden origin' });
+    if (bodyTypeRefused(req.headers)) return reply.code(415).send({ error: 'unsupported content type' });
+    return undefined;
+  });
   app.addHook('onSend', async (req, reply, payload) => {
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('X-Frame-Options', 'DENY');
@@ -410,7 +425,12 @@ export async function createServer(options = {}) {
 
   app.register(async (fastify) => {
     // @fastify/websocket v10 passes (socket, request) directly instead of a connection wrapper.
-    fastify.get('/ws', { websocket: true }, (socket) => {
+    fastify.get('/ws', { websocket: true }, (socket, req) => {
+      // The report is sent on connect, so a page on another origin must not be able to open this socket.
+      if (hostRefused(req.headers, ALLOWED_HOSTS) || originRefused(req.headers, ALLOWED_ORIGINS)) {
+        socket.close(1008, 'forbidden origin');
+        return;
+      }
       clients.add(socket);
       if (lastReport) {
         socket.send(JSON.stringify({ type: 'report', report: lastReport, generatedAt: lastGeneratedAt, initial: true }));

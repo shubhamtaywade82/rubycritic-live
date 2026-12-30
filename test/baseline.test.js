@@ -36,7 +36,11 @@ const report = {
 
 test('buildBaseline captures fingerprints, complexity, and summary counts', () => {
   const baseline = buildBaseline(report, { createdAt: '2026-01-01T00:00:00.000Z' });
-  assert.equal(baseline.version, 1);
+  assert.equal(baseline.version, 2);
+  assert.deepEqual(baseline.identityCounts, {
+    '["HighComplexity","app/services/alpha.rb","Alpha#call","has a flog score of #"]': 1,
+    '["FeatureEnvy","app/services/alpha.rb","Alpha#call","has feature envy"]': 1,
+  });
   assert.equal(baseline.createdAt, '2026-01-01T00:00:00.000Z');
   assert.equal(baseline.score, 78);
   assert.equal(baseline.totalSmells, 2);
@@ -49,6 +53,7 @@ test('buildBaseline captures fingerprints, complexity, and summary counts', () =
 
   const summary = baselineSummary(baseline);
   assert.equal(summary.fingerprintCount, 2);
+  assert.equal(summary.mode, 'identity');
   assert.equal(summary.trackedFiles, 2);
   assert.equal(summary.createdAt, '2026-01-01T00:00:00.000Z');
   assert.equal(baselineSummary(null), null);

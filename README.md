@@ -58,11 +58,15 @@ Copy `.env.example` to `.env` and adjust. Loaded automatically when present.
 - `POST /api/run` — trigger a fresh RubyCritic run
 - `GET /api/gate` — evaluate the quality gate; override thresholds per request with
   `?minScore=70&maxSmells=500&maxComplexity=50`. When a baseline exists the gate
-  ratchets: pre-existing debt is accepted and only regressions fail. Pass
+  ratchets: pre-existing debt is accepted and only regressions fail. Smells match
+  by type, file and method, so a metric-only change (a lower flog score, say) is
+  not a regression. Pass
   `?useBaseline=0` for the absolute gate.
-- `GET /api/baseline` — read the saved baseline summary (404 if none)
+- `GET /api/baseline` — read the saved baseline summary (404 if none); `mode` is
+  `identity`, or `fingerprint` for a baseline saved before identity matching
 - `POST /api/baseline` — snapshot the current report's fingerprints, score and
-  per-file complexity as the baseline
+  per-file complexity as the baseline, with identity counts for matching and the
+  fingerprints kept for older readers
 - `DELETE /api/baseline` — remove the baseline snapshot
 - `GET /api/sarif` — export the report as SARIF 2.1.0 (append `?download=1` for a
   file attachment, `?newOnly=1` to exclude baseline findings)

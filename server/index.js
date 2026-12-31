@@ -2,13 +2,13 @@ import Fastify from 'fastify';
 import fastifyWs from '@fastify/websocket';
 import fastifyCors from '@fastify/cors';
 import { bodyTypeRefused, hostRefused, MUTATING_METHODS, originRefused } from './request-guard.js';
-import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import chokidar from 'chokidar';
+import { spawnRubycritic } from './rubycritic-exec.js';
 import { buildSeedData } from './seed.js';
 import { buildFixPrompt, resolveOpenCodeModel, runOpenCode } from './ai-review.js';
 import { buildKnowledgeContext, detectTestFramework, parseDocList } from './knowledge.js';
@@ -292,10 +292,13 @@ export async function createServer(options = {}) {
     let settled = false;
     broadcast({ type: 'status', status: 'running' });
 
-    const child = spawn(RUBY_BIN, [RUBYCRITIC_BIN, ...resolveTargetDirs(), '-f', 'json', '--no-browser', '--path', REPORT_DIR], {
-      cwd: PROJECT_ROOT,
+    const child = spawnRubycritic({
+      rubyBin: RUBY_BIN,
+      rubycriticBin: RUBYCRITIC_BIN,
+      targets: resolveTargetDirs(),
+      reportDir: REPORT_DIR,
+      projectRoot: PROJECT_ROOT,
       env: buildRubyEnv(),
-      timeout: 300000,
     });
 
     let stderr = '';

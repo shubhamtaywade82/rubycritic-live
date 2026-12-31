@@ -150,7 +150,7 @@ test('runOpenCode aborts the child process and returns cancelled', async () => {
     child.stdout = new PassThrough();
     child.stderr = new PassThrough();
     child.stdin = new PassThrough();
-    child.kill = (sig) => { killedWith = sig; return true; };
+    child.kill = (sig) => { killedWith = sig; process.nextTick(() => child.emit('close', null)); return true; };
     return child;
   };
 
@@ -163,4 +163,41 @@ test('runOpenCode aborts the child process and returns cancelled', async () => {
 
   const already = await runOpenCode('PROMPT', { spawnFn: fakeSpawn, signal: controller.signal });
   assert.equal(already.cancelled, true);
+});
+
+// OpenCode loads plugins and config from the folder it starts in, so it must never start in the analyzed project.
+test('runOpenCode never starts OpenCode inside the project, and gives it no tools', async (t) => {
+  const project = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rc-ai-project-')));
+  const inheritedPwd = process.env.PWD;
+  process.env.PWD = project;
+  t.after(() => {
+    if (inheritedPwd === undefined) delete process.env.PWD;
+    else process.env.PWD = inheritedPwd;
+    fs.rmSync(project, { recursive: true, force: true });
+  });
+
+  let captured;
+  let existedAtSpawn = false;
+  const fakeSpawn = (bin, args, options) => {
+    captured = { args, options };
+    existedAtSpawn = fs.existsSync(options.cwd) && fs.readdirSync(options.cwd).length === 0;
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.stdin = new PassThrough();
+    process.nextTick(() => child.emit('close', 0));
+    return child;
+  };
+
+  await runOpenCode('PROMPT', { spawnFn: fakeSpawn, cwd: project });
+
+  const { args, options } = captured;
+  assert.notEqual(options.cwd, project);
+  assert.equal(path.relative(project, options.cwd).startsWith('..'), true, 'the run folder is outside the project');
+  assert.equal(existedAtSpawn, true, 'the run folder exists and is empty');
+  // OpenCode takes its project folder from PWD, so the inherited value matters as much as cwd.
+  assert.equal(options.env.PWD, options.cwd);
+  assert.ok(args.includes('--pure'), 'external plugins are off');
+  assert.deepEqual(JSON.parse(options.env.OPENCODE_PERMISSION), { '*': 'deny' });
+  assert.equal(fs.existsSync(options.cwd), false, 'the run folder is removed afterwards');
 });

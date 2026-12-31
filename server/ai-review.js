@@ -1,5 +1,6 @@
 import { spawn as defaultSpawn } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 export function resolveOpenCodeModel(raw) {
@@ -115,12 +116,17 @@ export function parseOpenCodeJsonl(stdout, onWarn) {
   return texts.join('\n\n') || 'No response.';
 }
 
+/**
+ * OpenCode loads plugins, MCP servers and settings from the folder it starts in, without asking. It gets an
+ * empty folder of its own, never the analyzed project, and no tools, because the prompt quotes untrusted source.
+ */
 export function runOpenCode(prompt, options = {}) {
   const spawnFn = options.spawnFn || defaultSpawn;
   const bin = options.bin || 'opencode';
   const model = options.model || resolveOpenCodeModel(process.env.OPENCODE_MODEL);
   const env = { ...process.env };
   if (!process.env.OPENCODE_API_KEY) delete env.OPENCODE_API_KEY;
+  env.OPENCODE_PERMISSION = JSON.stringify({ '*': 'deny' });
   const signal = options.signal;
 
   return new Promise((resolve) => {
@@ -129,7 +135,13 @@ export function runOpenCode(prompt, options = {}) {
     let stderr = '';
     let child = null;
     let killTimer = null;
+    let runDir = null;
 
+    const removeRunDir = () => {
+      if (!runDir) return;
+      try { rmSync(runDir, { recursive: true, force: true }); } catch (err) { if (options.onWarn) options.onWarn(`Could not remove ${runDir}: ${err.message}`); }
+      runDir = null;
+    };
     const cleanup = () => {
       if (signal) signal.removeEventListener('abort', onAbort);
     };
@@ -157,16 +169,30 @@ export function runOpenCode(prompt, options = {}) {
     }
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
 
-    child = spawnFn(bin, ['run', '-m', model, '--format', 'json'], {
-      cwd: options.cwd || process.cwd(),
-      timeout: options.timeoutMs || 300000,
-      env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    try {
+      runDir = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'rubycritic-live-ai-')));
+      // OpenCode takes its project folder from PWD, not only from the working directory.
+      env.PWD = runDir;
+      child = spawnFn(bin, ['run', '--pure', '-m', model, '--format', 'json'], {
+        cwd: runDir,
+        timeout: options.timeoutMs || 300000,
+        env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      removeRunDir();
+      finish({ ok: false, error: `Failed to start opencode: ${err.message}` });
+      return;
+    }
     child.stdout.on('data', (d) => { stdout += d.toString(); });
     child.stderr.on('data', (d) => { stderr += d.toString(); });
-    child.on('error', (err) => finish({ ok: false, error: `Failed to spawn opencode: ${err.message}` }));
+    child.on('error', (err) => {
+      removeRunDir();
+      finish({ ok: false, error: `Failed to spawn opencode: ${err.message}` });
+    });
     child.on('close', (code) => {
+      // Removed on close, not on cancel, so the folder is not deleted under a running process.
+      removeRunDir();
       if (settled) return;
       if (code !== 0) return finish({ ok: false, error: stderr.slice(0, 500) || `opencode exited ${code}` });
       finish({ ok: true, text: parseOpenCodeJsonl(stdout, options.onWarn) });

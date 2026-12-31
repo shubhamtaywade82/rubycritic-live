@@ -51,7 +51,8 @@ Copy `.env.example` to `.env` and adjust. Loaded automatically when present.
   `PROJECT_ROOT` or absolute) loaded as grounding for AI fix plans. RFC/guide docs named
   with `rspec` or `minitest` are matched to the project's detected test framework;
   generic docs (handbook, design patterns, architecture) are always included.
-- `RUBY_BIN` / `RUBYCRITIC_BIN` / `RUBYCRITIC_LIB` — override ruby/rubycritic paths
+- `RUBY_BIN` / `RUBYCRITIC_BIN` / `RUBYCRITIC_LIB` — override ruby/rubycritic paths.
+  Relative paths resolve from the server's directory, never from the project
 - `OPENCODE_MODEL` — OpenCode Go model (bare names are prefixed with `opencode-go/`)
 - `OPENCODE_BIN` — opencode executable (default `opencode`)
 - `OPENCODE_API_KEY` — API key passed to `opencode run`
@@ -86,11 +87,25 @@ Copy `.env.example` to `.env` and adjust. Loaded automatically when present.
 - `POST /api/ai-review/cancel` — cancel the running AI review (partial results are returned)
 - `WS /ws` — streams report/status updates plus AI review progress events
 
+## The analyzed project is untrusted
+
+- RubyCritic starts in a private temporary folder that holds links to the target dirs, a
+  link to the git history and a copy of `.reek.yml`. It does not start in the project, where
+  it would run `.simplecov` as Ruby and put the `.rubycritic.yml` `branch` value into a
+  shell command. Neither file has any effect here, and coverage is not read.
+- `rubycritic` is found on `PATH`, skipping relative entries and the project itself. It
+  must be a Ruby script, so with a shell shim (rbenv) set `RUBYCRITIC_BIN`.
+- An AI review starts only when you ask for one. `opencode` runs in an empty temporary
+  folder with `--pure` and no tools, so it sees only the excerpts in the prompt.
+  Checked with OpenCode 1.19.6.
+
 ## Tests
 
 ```bash
 npm test
 ```
+
+The tests need `ruby` on `PATH`.
 
 ## Notes
 

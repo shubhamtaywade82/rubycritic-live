@@ -1079,9 +1079,10 @@ function renderOverview(root){
       cats.slice(0, 9).map((c, i) => '<div class="cat-row" data-cat="' + c[0] + '"><span class="cat-name">' + c[0] + '</span><span class="cat-bar"><i style="width:' + (c[1] / maxCat * 100) + '%;background:' + CAT_PALETTE[i % CAT_PALETTE.length] + '"></i></span><span class="cat-n">' + c[1] + '</span></div>').join('') +
       '<button class="btn btn-ghost btn-sm" style="margin-top:10px" data-goto="smells">All ' + ALL_SMELLS.length + ' findings ' + ic('chevR', 12) + '</button></div>' +
     '<div class="card span12" style="--d:7"><h3>' + ic('zap', 15) + ' AI Review (OpenCode Go)</h3>' +
-      '<div id="ovAiStatus" style="color:var(--muted);font-size:12px;margin-bottom:8px">Loading AI review...</div>' +
+      '<div id="ovAiStatus" style="color:var(--muted);font-size:12px;margin-bottom:8px">Sends excerpts of the top three hotspot files to OpenCode Go, only when you ask.</div>' +
       '<div id="ovAiResult" style="padding:12px;background:var(--bg2);border:1px solid var(--line);border-radius:8px;font-size:13px;line-height:1.6;max-height:300px;overflow:auto"></div>' +
-      '<button class="btn btn-primary btn-sm" style="margin-top:10px" onclick="switchView(\'aireview\')">Full AI Review \u2192</button></div>' +
+      '<button class="btn btn-primary btn-sm" id="ovAiBtn" style="margin-top:10px;margin-right:8px">Review top 3 hotspots</button>' +
+      '<button class="btn btn-ghost btn-sm" style="margin-top:10px" onclick="switchView(\'aireview\')">Full AI Review \u2192</button></div>' +
     '<div class="card span12" style="--d:8"><h3>' + ic('layers', 15) + ' One pipeline, two independent engines</h3><div class="arch">' +
       '<div class="arch-node" style="border-color:rgba(88,166,255,.4)">' + ic('pulse', 14) + '<div>Native RFE \u00b7 Prism<small>graph \u00b7 cyclomatic \u00b7 SOLID \u00b7 dead code</small></div></div>' +
       '<span class="arch-arrow">' + ic('chevR', 15) + '</span>' +
@@ -1097,18 +1098,21 @@ function renderOverview(root){
   const tick = now => { const p = clampN((now - t0) / 950, 0, 1); const eased = 1 - Math.pow(1 - p, 3); const el = $('#scoreNum'); if (el) el.textContent = fmt1(CURRENT_SCORE * eased); if (p < 1) state.countRaf = requestAnimationFrame(tick); };
   state.countRaf = requestAnimationFrame(tick);
   drawTrend($('#trendChart'));
-  setTimeout(async () => {
+  const aiBtn = $('#ovAiBtn');
+  if (aiBtn) aiBtn.addEventListener('click', async () => {
     const st = $('#ovAiStatus'); const res = $('#ovAiResult');
     if (!st || !res) return;
+    aiBtn.disabled = true;
+    st.textContent = 'Running AI review...';
     try {
       const r = await fetch('/api/ai-review?limit=3', { method: 'POST' });
       const d = await r.json();
       if (d.error) { st.textContent = 'AI review unavailable: ' + d.error; return; }
       st.textContent = 'Model: ' + (d.model || '') + ' | Reviewed ' + (d.filesReviewed || 0) + ' of ' + (d.totalFiles || 0) + ' files';
-      if (window.marked) res.innerHTML = window.marked.parse((d.review || '').slice(0, 1500) + '\n\n...[see full review on AI Review page]');
-      else res.textContent = (d.review || '').slice(0, 1500);
+      renderMarkdownSafe(res, (d.review || '').slice(0, 1500) + '\n\n...[see full review on AI Review page]');
     } catch(e) { st.textContent = 'AI review failed: ' + e.message; }
-  }, 1000);
+    finally { aiBtn.disabled = false; }
+  });
   $$('[data-goto]', root).forEach(el => el.addEventListener('click', () => switchView(el.dataset.goto)));
   $$('.hs-row', root).forEach(el => el.addEventListener('click', () => openDrawer(el.dataset.path)));
   $$('.cat-row', root).forEach(el => el.addEventListener('click', () => { state.smells.cat = el.dataset.cat; state.smells.q = ''; state.smells.sev = 'all'; switchView('smells'); }));

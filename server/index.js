@@ -2,13 +2,13 @@ import Fastify from 'fastify';
 import fastifyWs from '@fastify/websocket';
 import fastifyCors from '@fastify/cors';
 import { bodyTypeRefused, hostRefused, MUTATING_METHODS, originRefused } from './request-guard.js';
-import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import chokidar from 'chokidar';
+import { spawnRubycritic } from './rubycritic-exec.js';
 import { buildSeedData } from './seed.js';
 import { buildFixPrompt, resolveOpenCodeModel, runOpenCode } from './ai-review.js';
 import { buildKnowledgeContext, detectTestFramework, parseDocList } from './knowledge.js';
@@ -261,7 +261,8 @@ export async function createServer(options = {}) {
     const rubyDir = path.isAbsolute(RUBY_BIN) ? `${path.dirname(RUBY_BIN)}:` : '';
     const gemBin = gemHome ? `${gemHome}/bin:` : '';
     const env = { ...process.env, PATH: `${rubyDir}${gemBin}${process.env.PATH || ''}` };
-    if (RUBYCRITIC_LIB) env.RUBYOPT = `-I${RUBYCRITIC_LIB}`;
+    // Ruby runs from a temporary folder, so the load path must be absolute.
+    if (RUBYCRITIC_LIB) env.RUBYOPT = `-I${path.resolve(RUBYCRITIC_LIB)}`;
     if (gemHome) env.GEM_HOME = gemHome;
     if (gemPath) env.GEM_PATH = gemPath;
     return env;
@@ -292,11 +293,22 @@ export async function createServer(options = {}) {
     let settled = false;
     broadcast({ type: 'status', status: 'running' });
 
-    const child = spawn(RUBY_BIN, [RUBYCRITIC_BIN, ...resolveTargetDirs(), '-f', 'json', '--no-browser', '--path', REPORT_DIR], {
-      cwd: PROJECT_ROOT,
-      env: buildRubyEnv(),
-      timeout: 300000,
-    });
+    let child;
+    try {
+      child = spawnRubycritic({
+        rubyBin: RUBY_BIN,
+        rubycriticBin: RUBYCRITIC_BIN,
+        targets: resolveTargetDirs(),
+        reportDir: REPORT_DIR,
+        projectRoot: PROJECT_ROOT,
+        env: buildRubyEnv(),
+      });
+    } catch (err) {
+      running = false;
+      app.log.error(err.message);
+      broadcast({ type: 'error', message: err.message });
+      return false;
+    }
 
     let stderr = '';
     let stdout = '';
@@ -427,7 +439,6 @@ export async function createServer(options = {}) {
         const res = await runOpenCodeFn(prompt, {
           bin: OPENCODE_BIN,
           model: OPENCODE_MODEL,
-          cwd: PROJECT_ROOT,
           signal: controller.signal,
           onWarn: (msg) => app.log.warn(msg),
         });
@@ -488,7 +499,6 @@ export async function createServer(options = {}) {
       const res = await runOpenCodeFn(prompt, {
         bin: OPENCODE_BIN,
         model: OPENCODE_MODEL,
-        cwd: PROJECT_ROOT,
         signal: controller.signal,
         onWarn: (msg) => app.log.warn(msg),
       });

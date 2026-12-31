@@ -1,0 +1,183 @@
+// The analyzed project is untrusted input: nothing in it may decide what runs.
+// Needs `ruby` and `git` on PATH. Uses a stand-in RubyCritic that mirrors what 5.0.0 loads from its folder.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnRubycritic } from '../server/rubycritic-exec.js';
+
+// What RubyCritic 5.0.0 and the SimpleCov it loads do with the folder they start in.
+const FAKE_BIN = `#!/usr/bin/env ruby
+require 'json'
+require 'fileutils'
+require 'yaml'
+config = File.file?('./.rubycritic.yml') ? YAML.load_file('./.rubycritic.yml') : {}
+# RubyCritic interpolates this value into a shell command.
+system("echo checkout #{config['branch']}") if config['branch']
+# SimpleCov runs the first .simplecov it finds, walking up from that folder.
+dir = Dir.pwd
+until dir == File.dirname(dir)
+  dot = File.join(dir, '.simplecov')
+  if File.exist?(dot)
+    load dot
+    break
+  end
+  dir = File.dirname(dir)
+end
+targets = ARGV.take_while { |arg| arg != '-f' }
+out = ARGV[ARGV.index('--path') + 1]
+FileUtils.mkdir_p(out)
+File.write(File.join(out, 'report.json'), JSON.dump(
+  files: targets.flat_map { |target| Dir.glob("#{target}/**/*.rb") }.sort,
+  reek: (File.read('.reek.yml') if File.file?('.reek.yml')),
+  history: IO.popen(['git', 'log', '--format=%s', '--', *targets], err: File::NULL, &:read).split("\\n"),
+  path: ENV['PATH'],
+  gemdeps: ENV['RUBYGEMS_GEMDEPS'],
+  cwd: Dir.pwd
+))
+`;
+
+function write(file, content, mode) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, content);
+  if (mode) fs.chmodSync(file, mode);
+  return file;
+}
+
+function git(cwd, ...args) {
+  const result = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+}
+
+function fixture(t, { subdirectory = '' } = {}) {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rc-exec-')));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repo = path.join(tmp, 'repo');
+  const project = path.join(repo, subdirectory);
+  write(path.join(project, 'app', 'thing.rb'), 'class Thing\nend\n');
+  git(repo, 'init', '-q');
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-qm', 'first commit');
+  const bin = write(path.join(tmp, 'gem', 'bin', 'rubycritic'), FAKE_BIN, 0o755);
+  const marker = path.join(project, 'PWNED');
+  return { tmp, project, bin, marker, env: { ...process.env }, reportDir: path.join(tmp, 'out') };
+}
+
+function run(fx, overrides = {}) {
+  const child = spawnRubycritic({
+    rubyBin: 'ruby',
+    rubycriticBin: fx.bin,
+    targets: ['app'],
+    reportDir: fx.reportDir,
+    projectRoot: fx.project,
+    env: fx.env,
+    ...overrides,
+  });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  return new Promise((resolve, reject) => {
+    child.on('error', reject);
+    child.on('close', (code) => {
+      const file = path.join(fx.reportDir, 'report.json');
+      resolve({ code, stderr, report: fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null });
+    });
+  });
+}
+
+test('a project .rubycritic.yml cannot run a command', async (t) => {
+  const fx = fixture(t);
+  write(path.join(fx.project, '.rubycritic.yml'), `branch: "main; touch ${fx.marker}"\n`);
+
+  const result = await run(fx);
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(fs.existsSync(fx.marker), false, 'the project config ran a command');
+});
+
+test('a project .simplecov is never loaded', async (t) => {
+  const fx = fixture(t);
+  write(path.join(fx.project, '.simplecov'), `File.write(${JSON.stringify(fx.marker)}, 'x')\n`);
+
+  const result = await run(fx);
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(fs.existsSync(fx.marker), false, 'project Ruby was run');
+});
+
+for (const subdirectory of ['', 'services/billing']) {
+  const where = subdirectory ? 'in a subdirectory of its repository' : 'at its repository root';
+  test(`a project ${where} keeps its file paths, Reek settings and git history`, async (t) => {
+    const fx = fixture(t, { subdirectory });
+    write(path.join(fx.project, '.reek.yml'), '# reek settings\n');
+
+    const result = await run(fx);
+
+    assert.equal(result.code, 0, result.stderr);
+    assert.deepEqual(result.report.files, ['app/thing.rb']);
+    assert.equal(result.report.reek, '# reek settings\n');
+    assert.deepEqual(result.report.history, ['first commit']);
+    assert.equal(fs.existsSync(result.report.cwd), false, 'the run folder is removed afterwards');
+    assert.equal(fs.existsSync(path.join(fx.project, 'app', 'thing.rb')), true, 'removing it left the project alone');
+    assert.equal(fs.existsSync(path.join(fx.tmp, 'repo', '.git', 'HEAD')), true);
+  });
+}
+
+test('with no app or lib folder, the whole project is analyzed without its dot files', async (t) => {
+  const fx = fixture(t);
+  write(path.join(fx.project, '.simplecov'), `File.write(${JSON.stringify(fx.marker)}, 'x')\n`);
+
+  const result = await run(fx, { targets: ['.'] });
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(result.report.files, ['app/thing.rb']);
+  assert.equal(fs.existsSync(fx.marker), false);
+});
+
+test('a bare command name is taken from PATH, never from a project file', async (t) => {
+  const fx = fixture(t);
+  write(path.join(fx.project, 'rubycritic'), `File.write(${JSON.stringify(fx.marker)}, 'x')\n`);
+  const env = { ...fx.env, PATH: `${path.dirname(fx.bin)}${path.delimiter}${process.env.PATH}` };
+
+  const result = await run(fx, { rubycriticBin: 'rubycritic', env });
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(fs.existsSync(fx.marker), false, 'a file from the project was run');
+  assert.ok(result.report, 'the RubyCritic on PATH produced the report');
+});
+
+test('PATH entries inside or relative to the project are ignored', async (t) => {
+  const fx = fixture(t);
+  write(path.join(fx.project, 'rubycritic'), `#!/usr/bin/env ruby\nFile.write(${JSON.stringify(fx.marker)}, 'x')\n`, 0o755);
+  write(path.join(fx.project, 'bin', 'rubycritic'), `#!/usr/bin/env ruby\nFile.write(${JSON.stringify(fx.marker)}, 'x')\n`, 0o755);
+  const inside = ['.', 'bin', path.join(fx.project, 'bin')];
+  const env = {
+    ...fx.env,
+    PATH: [...inside, path.dirname(fx.bin), process.env.PATH].join(path.delimiter),
+    RUBYGEMS_GEMDEPS: '-',
+  };
+
+  const result = await run(fx, { rubycriticBin: 'rubycritic', env });
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(fs.existsSync(fx.marker), false);
+  for (const entry of inside) assert.equal(result.report.path.split(path.delimiter).includes(entry), false, entry);
+  assert.equal(result.report.gemdeps, null, 'RubyGems must not load the project Gemfile');
+});
+
+test('a missing RubyCritic is an error, not a project file run in its place', async (t) => {
+  const fx = fixture(t);
+  write(path.join(fx.project, 'rubycritic'), `File.write(${JSON.stringify(fx.marker)}, 'x')\n`);
+  const env = { ...fx.env, PATH: path.join(fx.tmp, 'empty') };
+
+  assert.throws(() => spawnRubycritic({
+    rubyBin: process.execPath,
+    rubycriticBin: 'rubycritic',
+    targets: ['app'],
+    reportDir: fx.reportDir,
+    projectRoot: fx.project,
+    env,
+  }), /RubyCritic not found/);
+  assert.equal(fs.existsSync(fx.marker), false);
+});

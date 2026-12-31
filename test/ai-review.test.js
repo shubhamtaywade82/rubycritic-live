@@ -150,7 +150,7 @@ test('runOpenCode aborts the child process and returns cancelled', async () => {
     child.stdout = new PassThrough();
     child.stderr = new PassThrough();
     child.stdin = new PassThrough();
-    child.kill = (sig) => { killedWith = sig; return true; };
+    child.kill = (sig) => { killedWith = sig; process.nextTick(() => child.emit('close', null)); return true; };
     return child;
   };
 

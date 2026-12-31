@@ -439,7 +439,6 @@ export async function createServer(options = {}) {
         const res = await runOpenCodeFn(prompt, {
           bin: OPENCODE_BIN,
           model: OPENCODE_MODEL,
-          cwd: PROJECT_ROOT,
           signal: controller.signal,
           onWarn: (msg) => app.log.warn(msg),
         });
@@ -500,7 +499,6 @@ export async function createServer(options = {}) {
       const res = await runOpenCodeFn(prompt, {
         bin: OPENCODE_BIN,
         model: OPENCODE_MODEL,
-        cwd: PROJECT_ROOT,
         signal: controller.signal,
         onWarn: (msg) => app.log.warn(msg),
       });

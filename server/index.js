@@ -261,7 +261,8 @@ export async function createServer(options = {}) {
     const rubyDir = path.isAbsolute(RUBY_BIN) ? `${path.dirname(RUBY_BIN)}:` : '';
     const gemBin = gemHome ? `${gemHome}/bin:` : '';
     const env = { ...process.env, PATH: `${rubyDir}${gemBin}${process.env.PATH || ''}` };
-    if (RUBYCRITIC_LIB) env.RUBYOPT = `-I${RUBYCRITIC_LIB}`;
+    // Ruby runs inside the project, so a relative load path would point at the project's own files.
+    if (RUBYCRITIC_LIB) env.RUBYOPT = `-I${path.resolve(RUBYCRITIC_LIB)}`;
     if (gemHome) env.GEM_HOME = gemHome;
     if (gemPath) env.GEM_PATH = gemPath;
     return env;
@@ -292,14 +293,22 @@ export async function createServer(options = {}) {
     let settled = false;
     broadcast({ type: 'status', status: 'running' });
 
-    const child = spawnRubycritic({
-      rubyBin: RUBY_BIN,
-      rubycriticBin: RUBYCRITIC_BIN,
-      targets: resolveTargetDirs(),
-      reportDir: REPORT_DIR,
-      projectRoot: PROJECT_ROOT,
-      env: buildRubyEnv(),
-    });
+    let child;
+    try {
+      child = spawnRubycritic({
+        rubyBin: RUBY_BIN,
+        rubycriticBin: RUBYCRITIC_BIN,
+        targets: resolveTargetDirs(),
+        reportDir: REPORT_DIR,
+        projectRoot: PROJECT_ROOT,
+        env: buildRubyEnv(),
+      });
+    } catch (err) {
+      running = false;
+      app.log.error(err.message);
+      broadcast({ type: 'error', message: err.message });
+      return false;
+    }
 
     let stderr = '';
     let stdout = '';

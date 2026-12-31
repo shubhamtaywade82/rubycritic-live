@@ -261,7 +261,7 @@ export async function createServer(options = {}) {
     const rubyDir = path.isAbsolute(RUBY_BIN) ? `${path.dirname(RUBY_BIN)}:` : '';
     const gemBin = gemHome ? `${gemHome}/bin:` : '';
     const env = { ...process.env, PATH: `${rubyDir}${gemBin}${process.env.PATH || ''}` };
-    // Ruby runs inside the project, so a relative load path would point at the project's own files.
+    // Ruby runs from a temporary folder, so the load path must be absolute.
     if (RUBYCRITIC_LIB) env.RUBYOPT = `-I${path.resolve(RUBYCRITIC_LIB)}`;
     if (gemHome) env.GEM_HOME = gemHome;
     if (gemPath) env.GEM_PATH = gemPath;

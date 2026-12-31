@@ -89,9 +89,10 @@ Copy `.env.example` to `.env` and adjust. Loaded automatically when present.
 
 ## The analyzed project is untrusted
 
-- The project's `.rubycritic.yml` is not read: RubyCritic puts its `branch` value into a
-  shell command. Settings such as `coverage_path` or `minimum_score` there have no effect.
-  `.reek.yml` still applies.
+- RubyCritic starts in a private temporary folder that holds links to the target dirs, a
+  link to the git history and a copy of `.reek.yml`. It does not start in the project, where
+  it would run `.simplecov` as Ruby and put the `.rubycritic.yml` `branch` value into a
+  shell command. Neither file has any effect here, and coverage is not read.
 - `rubycritic` is found on `PATH`, skipping relative entries and the project itself. It
   must be a Ruby script, so with a shell shim (rbenv) set `RUBYCRITIC_BIN`.
 - An AI review starts only when you ask for one. `opencode` runs in an empty temporary

@@ -32,7 +32,7 @@ FileUtils.mkdir_p(out)
 File.write(File.join(out, 'report.json'), JSON.dump(
   files: targets.flat_map { |target| Dir.glob("#{target}/**/*.rb") }.sort,
   reek: (File.read('.reek.yml') if File.file?('.reek.yml')),
-  history: IO.popen(['git', 'log', '--format=%s', '--', *targets], err: File::NULL, &:read).split("\\\\n"),
+  history: IO.popen(['git', 'log', '--format=%s', '--', *targets], err: File::NULL, &:read).split("\\n"),
   path: ENV['PATH'],
   gemdeps: ENV['RUBYGEMS_GEMDEPS'],
   cwd: Dir.pwd
@@ -119,8 +119,21 @@ for (const subdirectory of ['', 'services/billing']) {
     assert.equal(result.report.reek, '# reek settings\n');
     assert.deepEqual(result.report.history, ['first commit']);
     assert.equal(fs.existsSync(result.report.cwd), false, 'the run folder is removed afterwards');
+    assert.equal(fs.existsSync(path.join(fx.project, 'app', 'thing.rb')), true, 'removing it left the project alone');
+    assert.equal(fs.existsSync(path.join(fx.tmp, 'repo', '.git', 'HEAD')), true);
   });
 }
+
+test('with no app or lib folder, the whole project is analyzed without its dot files', async (t) => {
+  const fx = fixture(t);
+  write(path.join(fx.project, '.simplecov'), `File.write(${JSON.stringify(fx.marker)}, 'x')\n`);
+
+  const result = await run(fx, { targets: ['.'] });
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(result.report.files, ['app/thing.rb']);
+  assert.equal(fs.existsSync(fx.marker), false);
+});
 
 test('a bare command name is taken from PATH, never from a project file', async (t) => {
   const fx = fixture(t);

@@ -61,6 +61,30 @@ test('buildFixPrompt requests unified diff blocks with source excerpt', () => {
     assert.match(prompt, /--- a\/<path>/);
     assert.match(prompt, /def foo/);
     assert.match(prompt, /Do NOT output separate Before\/After/);
+    assert.match(prompt, /specific RSpec\/Minitest cases/);
+    assert.doesNotMatch(prompt, /Project knowledge base/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('buildFixPrompt injects knowledge grounding and framework-specific verification', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rc-ai-grounding-'));
+  try {
+    const file = path.join(root, 'app.rb');
+    fs.writeFileSync(file, 'def foo\n  1 + 1\nend\n');
+    const knowledgeText = '### ruby-rails-handbook.md — Complexity\nExtract method when flog is high.';
+    const prompt = buildFixPrompt(root, [{
+      path: 'app.rb', complexity: 12, rating: 'C', churn: 4,
+      smells: [{ type: 'HighComplexity', message: 'too complex', locations: [{ line: 1 }] }],
+    }], { score: 65, single: true, knowledgeText, testFramework: 'rspec' });
+
+    assert.match(prompt, /## Project knowledge base/);
+    assert.match(prompt, /ruby-rails-handbook\.md — Complexity/);
+    assert.match(prompt, /Extract method when flog is high/);
+    assert.match(prompt, /specific RSpec cases/);
+    assert.doesNotMatch(prompt, /RSpec\/Minitest cases/);
+    assert.ok(prompt.indexOf('Project knowledge base') < prompt.indexOf('### app.rb'));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

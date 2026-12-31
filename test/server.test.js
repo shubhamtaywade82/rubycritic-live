@@ -72,6 +72,105 @@ test('parseCliArgs parses project, port, help and reports errors', () => {
   assert.ok(parseCliArgs(['--project']).errors.length > 0);
 });
 
+test('parseCliArgs accepts repeatable targets and knowledge options', () => {
+  assert.deepEqual(parseCliArgs(['--targets', 'app,packs', '--targets', 'engines', '--knowledge=docs/handbook.md']), {
+    project: null,
+    port: null,
+    help: false,
+    errors: [],
+    targets: 'app,packs,engines',
+    knowledge: 'docs/handbook.md',
+  });
+  assert.ok(parseCliArgs(['--targets']).errors.length > 0);
+  assert.ok(parseCliArgs(['--knowledge=']).errors.length > 0);
+});
+
+test('target dirs are configurable, contained to project root, and reported in status', async (t) => {
+  const fixture = makeFixture();
+  fs.mkdirSync(path.join(fixture.projectRoot, 'packs', 'billing'), { recursive: true });
+  fs.mkdirSync(path.join(fixture.projectRoot, 'engines', 'webhooks'), { recursive: true });
+  fs.writeFileSync(path.join(fixture.projectRoot, 'packs', 'billing', 'invoice.rb'), 'class Invoice; end\n');
+  const outside = path.join(fixture.tmp, 'outside');
+  fs.mkdirSync(outside, { recursive: true });
+  const server = await createServer(baseOptions(fixture, {
+    targetDirs: 'app, packs, engines, ../outside',
+  }));
+  t.after(async () => {
+    await server.close();
+    fs.rmSync(fixture.tmp, { recursive: true, force: true });
+  });
+
+  const status = await server.app.inject({ headers: LOCAL, method: 'GET', url: '/api/status' });
+  assert.deepEqual(status.json().targetDirs, ['app', 'packs', 'engines']);
+  assert.deepEqual(server.state().targetDirs, ['app', 'packs', 'engines']);
+  assert.deepEqual(status.json().knowledgePaths, []);
+
+  const auto = await createServer(baseOptions(fixture));
+  t.after(async () => { await auto.close(); });
+  const autoStatus = await auto.app.inject({ headers: LOCAL, method: 'GET', url: '/api/status' });
+  assert.deepEqual(autoStatus.json().targetDirs, ['app', 'packs', 'engines']);
+});
+
+test('AI fix plans are grounded in selected knowledge docs and test framework', async (t) => {
+  const fixture = makeFixture();
+  fs.mkdirSync(path.join(fixture.projectRoot, 'docs'), { recursive: true });
+  fs.mkdirSync(path.join(fixture.projectRoot, 'spec'), { recursive: true });
+  fs.writeFileSync(path.join(fixture.projectRoot, 'Gemfile'), 'gem "rspec-rails"\n');
+  fs.writeFileSync(path.join(fixture.projectRoot, 'docs', 'ruby-rails-handbook.md'), [
+    '# Complexity',
+    'Extract method when a method has a high flog score. Keep methods small.',
+    '',
+    '# Feature envy',
+    'Move method to the object that owns the data.',
+  ].join('\n'));
+  fs.writeFileSync(path.join(fixture.projectRoot, 'docs', 'RSPEC-guide.md'), [
+    '# RSpec verification',
+    'Write a focused RSpec example before refactoring and run bundle exec rspec.',
+  ].join('\n'));
+  fs.writeFileSync(path.join(fixture.projectRoot, 'docs', 'MINITEST-guide.md'), [
+    '# Minitest verification',
+    'Use Minitest::Test and run bundle exec rake test.',
+  ].join('\n'));
+
+  const calls = [];
+  const server = await createServer(baseOptions(fixture, {
+    knowledgeDocs: 'docs',
+    runOpenCodeFn: async (prompt, opts) => {
+      calls.push({ prompt, opts });
+      return { ok: true, text: '### Fix\n```diff\n--- a/x\n+++ b/x\n```' };
+    },
+  }));
+  t.after(async () => {
+    await server.close();
+    fs.rmSync(fixture.tmp, { recursive: true, force: true });
+  });
+
+  const status = await server.app.inject({ headers: LOCAL, method: 'GET', url: '/api/status' });
+  assert.deepEqual(status.json().knowledgePaths, ['docs']);
+  assert.equal(status.json().testFramework, 'rspec');
+
+  const fileReview = await server.app.inject({ headers: LOCAL, method: 'POST', url: '/api/ai-review/file?path=app%2Fservices%2Falpha.rb' });
+  assert.equal(fileReview.statusCode, 200);
+  const body = fileReview.json();
+  assert.equal(body.testFramework, 'rspec');
+  assert.ok(body.knowledgeSources.some((s) => s.doc === 'ruby-rails-handbook.md'));
+  assert.ok(body.knowledgeSources.some((s) => s.doc === 'RSPEC-guide.md'));
+  assert.ok(body.knowledgeSources.every((s) => s.doc !== 'MINITEST-guide.md'));
+
+  assert.equal(calls.length, 1);
+  const prompt = calls[0].prompt;
+  assert.match(prompt, /## Project knowledge base/);
+  assert.match(prompt, /ruby-rails-handbook\.md/);
+  assert.match(prompt, /RSPEC-guide\.md/);
+  assert.match(prompt, /specific RSpec cases/);
+  assert.doesNotMatch(prompt, /MINITEST-guide\.md/);
+
+  const review = await server.app.inject({ headers: LOCAL, method: 'POST', url: '/api/ai-review?limit=1' });
+  assert.equal(review.statusCode, 200);
+  assert.ok(review.json().knowledgeSources.length > 0);
+  assert.match(calls[1].prompt, /## Project knowledge base/);
+});
+
 test('API serves status, report, gate, SARIF and rendered workbench', async (t) => {
   const fixture = makeFixture();
   const server = await createServer(baseOptions(fixture));

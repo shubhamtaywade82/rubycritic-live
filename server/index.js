@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import chokidar from 'chokidar';
 import { buildSeedData } from './seed.js';
 import { buildFixPrompt, resolveOpenCodeModel, runOpenCode } from './ai-review.js';
+import { buildKnowledgeContext, detectTestFramework, parseDocList } from './knowledge.js';
 import { buildGate, buildSarif, resolveThresholds } from './quality.js';
 import {
   baselineFilePath,
@@ -34,15 +35,21 @@ const SEED_END = '/* ============================== STATE ======================
 export const USAGE = `Usage: rubycritic-live [options]
 
 Options:
-  --project <path>   Rails project to analyze (default: PROJECT_ROOT or cwd)
-  --port <number>    HTTP port (default: PORT or 4310)
-  -h, --help         Show this help
+  --project <path>      Rails project to analyze (default: PROJECT_ROOT or cwd)
+  --port <number>       HTTP port (default: PORT or 4310)
+  --targets <dirs>      Comma-separated project dirs to analyze/watch (default: app, lib when present)
+  --knowledge <paths>   Comma-separated knowledge docs/dirs for AI fix-plan grounding
+  -h, --help            Show this help
 
 Environment:
-  PROJECT_ROOT, PROJECT_NAME, PORT, REPORTS_BASE,
+  PROJECT_ROOT, PROJECT_NAME, PORT, REPORTS_BASE, TARGET_DIRS, KNOWLEDGE_DOCS,
   RUBY_BIN, RUBYCRITIC_BIN, RUBYCRITIC_LIB,
   OPENCODE_BIN, OPENCODE_MODEL, OPENCODE_API_KEY,
   QUALITY_GATE_MIN_SCORE, QUALITY_GATE_MAX_SMELLS, QUALITY_GATE_MAX_COMPLEXITY`;
+
+function appendCsv(current, value) {
+  return current ? `${current},${value}` : value;
+}
 
 export function parseCliArgs(argv = []) {
   const out = { project: null, port: null, help: false, errors: [] };
@@ -67,6 +74,26 @@ export function parseCliArgs(argv = []) {
       const port = Number(arg.slice('--port='.length));
       if (!Number.isInteger(port) || port < 0 || port > 65535) out.errors.push('--port must be an integer between 0 and 65535');
       else out.port = port;
+    } else if (arg === '--targets' || arg === '--knowledge') {
+      const value = argv[++i];
+      if (!value || String(value).startsWith('-')) {
+        out.errors.push(`${arg} requires a path or comma-separated list`);
+      } else if (arg === '--targets') {
+        out.targets = appendCsv(out.targets, String(value));
+      } else {
+        out.knowledge = appendCsv(out.knowledge, String(value));
+      }
+    } else if (arg.startsWith('--targets=') || arg.startsWith('--knowledge=')) {
+      const eq = arg.indexOf('=');
+      const key = arg.slice(2, eq);
+      const value = arg.slice(eq + 1);
+      if (!value.trim()) {
+        out.errors.push(`--${key} requires a path or comma-separated list`);
+      } else if (key === 'targets') {
+        out.targets = appendCsv(out.targets, value);
+      } else {
+        out.knowledge = appendCsv(out.knowledge, value);
+      }
     } else {
       out.errors.push(`Unknown option: ${arg}`);
     }
@@ -112,6 +139,9 @@ export async function createServer(options = {}) {
   const OPENCODE_MODEL = resolveOpenCodeModel(options.opencodeModel ?? process.env.OPENCODE_MODEL);
   const OPENCODE_BIN = options.opencodeBin || process.env.OPENCODE_BIN || 'opencode';
   const runOpenCodeFn = options.runOpenCodeFn || runOpenCode;
+  const TARGET_DIRS_CONFIG = options.targetDirs ?? cli.targets ?? process.env.TARGET_DIRS ?? '';
+  const KNOWLEDGE_PATHS = parseDocList(options.knowledgeDocs ?? cli.knowledge ?? process.env.KNOWLEDGE_DOCS ?? '');
+  const warnedKnowledge = new Set();
 
   // Pair RVM ruby binary with its own gemset so a caller shell's GEM_HOME cannot cause Gem::ConflictError.
   const RVM_MATCH = RUBY_BIN.match(/^(.*\/\.rvm)\/rubies\/([^/]+)\/bin\/ruby$/);
@@ -176,8 +206,38 @@ export async function createServer(options = {}) {
   }
 
   function resolveTargetDirs() {
-    const dirs = ['app', 'lib'].filter((d) => existsSync(path.join(PROJECT_ROOT, d)));
+    const configured = parseDocList(TARGET_DIRS_CONFIG);
+    const candidates = configured.length > 0 ? configured : ['app', 'lib', 'packs', 'engines'];
+    const dirs = [];
+    for (const raw of candidates) {
+      const abs = path.resolve(PROJECT_ROOT, raw);
+      const rel = path.relative(PROJECT_ROOT, abs);
+      if (rel === '') {
+        dirs.push('.');
+        continue;
+      }
+      if (rel.startsWith('..') || path.isAbsolute(rel)) {
+        app.log.warn(`ignoring target dir outside project root: ${raw}`);
+        continue;
+      }
+      if (!existsSync(abs)) continue;
+      dirs.push(rel.split(path.sep).join('/'));
+    }
     return dirs.length > 0 ? dirs : ['.'];
+  }
+
+  function knowledgeFor(modules, overridePaths) {
+    const paths = overridePaths !== undefined ? parseDocList(overridePaths) : KNOWLEDGE_PATHS;
+    if (paths.length === 0) {
+      return { text: '', sources: [], docs: [], warnings: [], framework: detectTestFramework(PROJECT_ROOT) };
+    }
+    const result = buildKnowledgeContext({ projectRoot: PROJECT_ROOT, paths, modules });
+    for (const warning of result.warnings) {
+      if (warnedKnowledge.has(warning)) continue;
+      warnedKnowledge.add(warning);
+      app.log.warn(warning);
+    }
+    return result;
   }
 
   let lastReport;
@@ -270,6 +330,9 @@ export async function createServer(options = {}) {
     hasBaseline: Boolean(loadBaseline()),
     generatedAt: lastGeneratedAt,
     projectRoot: PROJECT_ROOT,
+    targetDirs: resolveTargetDirs(),
+    knowledgePaths: [...KNOWLEDGE_PATHS],
+    testFramework: detectTestFramework(PROJECT_ROOT),
   }));
 
   app.get('/api/report', async (req, reply) => {
@@ -343,6 +406,7 @@ export async function createServer(options = {}) {
     aiRunning = true;
     const controller = new AbortController();
     aiAbort = controller;
+    const knowledge = knowledgeFor(selected);
     const totalBatches = Math.ceil(selected.length / 3);
     let filesDone = 0;
     let batchDone = 0;
@@ -354,7 +418,12 @@ export async function createServer(options = {}) {
         if (controller.signal.aborted) { cancelled = true; break; }
         const batch = selected.slice(i, i + 3);
         broadcastAi({ stage: 'batch-start', batch: batchDone, batches: totalBatches, filesDone, filesTotal: selected.length });
-        const prompt = buildFixPrompt(PROJECT_ROOT, batch, { score: lastReport.score, maxLines: 120 });
+        const prompt = buildFixPrompt(PROJECT_ROOT, batch, {
+          score: lastReport.score,
+          maxLines: 120,
+          knowledgeText: knowledge.text,
+          testFramework: knowledge.framework,
+        });
         const res = await runOpenCodeFn(prompt, {
           bin: OPENCODE_BIN,
           model: OPENCODE_MODEL,
@@ -380,6 +449,8 @@ export async function createServer(options = {}) {
         filesReviewed: filesDone,
         totalFiles: allFilesWithSmells.length,
         cancelled,
+        knowledgeSources: knowledge.sources,
+        testFramework: knowledge.framework,
       };
     } finally {
       aiRunning = false;
@@ -406,7 +477,14 @@ export async function createServer(options = {}) {
     const controller = new AbortController();
     aiAbort = controller;
     try {
-      const prompt = buildFixPrompt(PROJECT_ROOT, [mod], { score: lastReport.score, maxLines: 220, single: true });
+      const knowledge = knowledgeFor([mod]);
+      const prompt = buildFixPrompt(PROJECT_ROOT, [mod], {
+        score: lastReport.score,
+        maxLines: 220,
+        single: true,
+        knowledgeText: knowledge.text,
+        testFramework: knowledge.framework,
+      });
       const res = await runOpenCodeFn(prompt, {
         bin: OPENCODE_BIN,
         model: OPENCODE_MODEL,
@@ -416,7 +494,13 @@ export async function createServer(options = {}) {
       });
       if (res.cancelled) return { model: OPENCODE_MODEL, path: filePath, cancelled: true, review: 'Review cancelled.' };
       if (!res.ok) return reply.code(500).send({ error: 'AI fix plan failed: ' + res.error });
-      return { model: OPENCODE_MODEL, path: filePath, review: res.text };
+      return {
+        model: OPENCODE_MODEL,
+        path: filePath,
+        review: res.text,
+        knowledgeSources: knowledge.sources,
+        testFramework: knowledge.framework,
+      };
     } finally {
       aiRunning = false;
       if (aiAbort === controller) aiAbort = null;
@@ -498,6 +582,7 @@ export async function createServer(options = {}) {
   async function start() {
     await app.listen({ port: PORT, host: '127.0.0.1' });
     app.log.info(`rubycritic-live on http://127.0.0.1:${PORT}`);
+    app.log.info(`targets: ${resolveTargetDirs().join(', ')}${KNOWLEDGE_PATHS.length ? `; knowledge: ${KNOWLEDGE_PATHS.join(', ')}` : ''}`);
     if (options.watch !== false) {
       const watchPaths = resolveTargetDirs().map((d) => path.join(PROJECT_ROOT, d));
       watcher = chokidar.watch(watchPaths, { ignored: /(node_modules|\.git|tmp\/rubycritic)/, ignoreInitial: true });
@@ -524,7 +609,15 @@ export async function createServer(options = {}) {
     start,
     close,
     runRubycritic,
-    state: () => ({ running, aiRunning, lastReport, lastGeneratedAt, projectRoot: PROJECT_ROOT }),
+    state: () => ({
+      running,
+      aiRunning,
+      lastReport,
+      lastGeneratedAt,
+      projectRoot: PROJECT_ROOT,
+      targetDirs: resolveTargetDirs(),
+      knowledgePaths: [...KNOWLEDGE_PATHS],
+    }),
   };
 }
 

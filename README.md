@@ -31,6 +31,10 @@ node server/index.js --project /home/nemesis/projects/indian-trading/algo-scalpe
 
 - `--project <path>` — Rails project to analyze (overrides `PROJECT_ROOT`)
 - `--port <number>` — HTTP port (overrides `PORT`)
+- `--targets <dirs>` — comma-separated project dirs to analyze and watch (repeatable;
+  overrides `TARGET_DIRS`). Defaults to whichever of `app`, `lib`, `packs`, `engines` exist.
+- `--knowledge <paths>` — comma-separated Markdown/text docs or directories for AI
+  fix-plan grounding (repeatable; overrides `KNOWLEDGE_DOCS`)
 - `-h`, `--help` — print usage
 
 ## Env vars
@@ -41,6 +45,12 @@ Copy `.env.example` to `.env` and adjust. Loaded automatically when present.
 - `PROJECT_NAME` — display name (default: basename of `PROJECT_ROOT`)
 - `PORT` — server port (default 4310)
 - `REPORTS_BASE` — where report.json is written (default `~/.rfe-live/reports`)
+- `TARGET_DIRS` — comma-separated project dirs to analyze and watch, e.g.
+  `app,lib,packs,engines` (default: existing `app`, `lib`, `packs`, `engines`, else `.`)
+- `KNOWLEDGE_DOCS` — comma-separated Markdown/text docs or directories (relative to
+  `PROJECT_ROOT` or absolute) loaded as grounding for AI fix plans. RFC/guide docs named
+  with `rspec` or `minitest` are matched to the project's detected test framework;
+  generic docs (handbook, design patterns, architecture) are always included.
 - `RUBY_BIN` / `RUBYCRITIC_BIN` / `RUBYCRITIC_LIB` — override ruby/rubycritic paths
 - `OPENCODE_MODEL` — OpenCode Go model (bare names are prefixed with `opencode-go/`)
 - `OPENCODE_BIN` — opencode executable (default `opencode`)
@@ -53,7 +63,8 @@ Copy `.env.example` to `.env` and adjust. Loaded automatically when present.
 ## API
 
 - `GET /healthz` — liveness/readiness probe (`ok`, report and run flags)
-- `GET /api/status` — run state, report/baseline presence, project root
+- `GET /api/status` — run state, report/baseline presence, project root, resolved
+  target dirs, configured knowledge paths and detected test framework
 - `GET /api/report` — raw RubyCritic JSON report
 - `POST /api/run` — trigger a fresh RubyCritic run
 - `GET /api/gate` — evaluate the quality gate; override thresholds per request with
@@ -83,7 +94,13 @@ npm test
 
 ## Notes
 
-- File watcher re-runs rubycritic (debounced 1.5s) on changes under `app/` and `lib/`.
+- File watcher re-runs rubycritic (debounced 1.5s) on changes under the resolved target
+  dirs (default: existing `app/`, `lib/`, `packs/`, `engines/`; override with
+  `TARGET_DIRS` or `--targets`). Target paths outside `PROJECT_ROOT` are ignored.
+- Knowledge docs passed via `KNOWLEDGE_DOCS` or `--knowledge` are split into headings,
+  ranked against each file's RubyCritic smells (complexity, feature envy, data clumps,
+  naming, etc.) and injected into the AI fix prompt. Selected docs/headings are returned
+  as `knowledgeSources` on AI review responses.
 - Manual re-run: click "Run now" or `POST /api/run`.
 - WebSocket at `/ws` streams `{ type: 'report', report }` on every completed run and
   `{ type: 'ai-progress', ... }` while an AI review is running.

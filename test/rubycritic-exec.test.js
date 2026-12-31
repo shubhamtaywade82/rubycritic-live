@@ -1,47 +1,42 @@
 // The analyzed project is untrusted input: nothing in it may decide what runs.
-// Needs `ruby` on PATH. Uses a stand-in RubyCritic that mirrors how 5.0.0 reads ./.rubycritic.yml.
+// Needs `ruby` and `git` on PATH. Uses a stand-in RubyCritic that mirrors what 5.0.0 loads from its folder.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnRubycritic } from '../server/rubycritic-exec.js';
 
-const CONFIG_READER = `
-require 'yaml'
-module RubyCritic
-  module Cli
-    class Options
-      class File
-        def initialize(filename = './.rubycritic.yml')
-          @filename = filename
-          @options = {}
-        end
-
-        def parse
-          @options = YAML.load_file(@filename) if ::File.file?(@filename)
-        end
-
-        def branch
-          @options['branch']
-        end
-      end
-    end
-  end
-end
-`;
-
+// What RubyCritic 5.0.0 and the SimpleCov it loads do with the folder they start in.
 const FAKE_BIN = `#!/usr/bin/env ruby
 require 'json'
 require 'fileutils'
-require 'rubycritic/cli/options/file'
-config = RubyCritic::Cli::Options::File.new
-config.respond_to?(:parse) ? config.parse : config.load_file
-# RubyCritic 5.0.0 interpolates this value into a shell command.
-system("echo checkout #{config.branch}") if config.branch
+require 'yaml'
+config = File.file?('./.rubycritic.yml') ? YAML.load_file('./.rubycritic.yml') : {}
+# RubyCritic interpolates this value into a shell command.
+system("echo checkout #{config['branch']}") if config['branch']
+# SimpleCov runs the first .simplecov it finds, walking up from that folder.
+dir = Dir.pwd
+until dir == File.dirname(dir)
+  dot = File.join(dir, '.simplecov')
+  if File.exist?(dot)
+    load dot
+    break
+  end
+  dir = File.dirname(dir)
+end
+targets = ARGV.take_while { |arg| arg != '-f' }
 out = ARGV[ARGV.index('--path') + 1]
 FileUtils.mkdir_p(out)
-File.write(File.join(out, 'report.json'), JSON.dump(argv: ARGV, path: ENV['PATH'], gemdeps: ENV['RUBYGEMS_GEMDEPS'], cwd: Dir.pwd))
+File.write(File.join(out, 'report.json'), JSON.dump(
+  files: targets.flat_map { |target| Dir.glob("#{target}/**/*.rb") }.sort,
+  reek: (File.read('.reek.yml') if File.file?('.reek.yml')),
+  history: IO.popen(['git', 'log', '--format=%s', '--', *targets], err: File::NULL, &:read).split("\\\\n"),
+  path: ENV['PATH'],
+  gemdeps: ENV['RUBYGEMS_GEMDEPS'],
+  cwd: Dir.pwd
+))
 `;
 
 function write(file, content, mode) {
@@ -51,17 +46,23 @@ function write(file, content, mode) {
   return file;
 }
 
-function fixture(t, { reader = CONFIG_READER } = {}) {
+function git(cwd, ...args) {
+  const result = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+}
+
+function fixture(t, { subdirectory = '' } = {}) {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rc-exec-')));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
-  const project = path.join(tmp, 'project');
-  fs.mkdirSync(path.join(project, 'app'), { recursive: true });
-  const lib = path.join(tmp, 'lib');
-  write(path.join(lib, 'rubycritic', 'cli', 'options', 'file.rb'), reader);
+  const repo = path.join(tmp, 'repo');
+  const project = path.join(repo, subdirectory);
+  write(path.join(project, 'app', 'thing.rb'), 'class Thing\nend\n');
+  git(repo, 'init', '-q');
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-qm', 'first commit');
   const bin = write(path.join(tmp, 'gem', 'bin', 'rubycritic'), FAKE_BIN, 0o755);
   const marker = path.join(project, 'PWNED');
-  const env = { ...process.env, RUBYOPT: `-I${lib}` };
-  return { tmp, project, bin, marker, env, reportDir: path.join(tmp, 'out') };
+  return { tmp, project, bin, marker, env: { ...process.env }, reportDir: path.join(tmp, 'out') };
 }
 
 function run(fx, overrides = {}) {
@@ -93,17 +94,33 @@ test('a project .rubycritic.yml cannot run a command', async (t) => {
 
   assert.equal(result.code, 0, result.stderr);
   assert.equal(fs.existsSync(fx.marker), false, 'the project config ran a command');
-  assert.equal(result.report.cwd, fx.project, 'paths and .reek.yml still resolve from the project');
 });
 
-test('a RubyCritic that the guard cannot patch is not run', async (t) => {
-  const fx = fixture(t, { reader: CONFIG_READER.replace('def parse', 'def load_file') });
+test('a project .simplecov is never loaded', async (t) => {
+  const fx = fixture(t);
+  write(path.join(fx.project, '.simplecov'), `File.write(${JSON.stringify(fx.marker)}, 'x')\n`);
 
   const result = await run(fx);
 
-  assert.notEqual(result.code, 0);
-  assert.equal(result.report, null);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(fs.existsSync(fx.marker), false, 'project Ruby was run');
 });
+
+for (const subdirectory of ['', 'services/billing']) {
+  const where = subdirectory ? 'in a subdirectory of its repository' : 'at its repository root';
+  test(`a project ${where} keeps its file paths, Reek settings and git history`, async (t) => {
+    const fx = fixture(t, { subdirectory });
+    write(path.join(fx.project, '.reek.yml'), '# reek settings\n');
+
+    const result = await run(fx);
+
+    assert.equal(result.code, 0, result.stderr);
+    assert.deepEqual(result.report.files, ['app/thing.rb']);
+    assert.equal(result.report.reek, '# reek settings\n');
+    assert.deepEqual(result.report.history, ['first commit']);
+    assert.equal(fs.existsSync(result.report.cwd), false, 'the run folder is removed afterwards');
+  });
+}
 
 test('a bare command name is taken from PATH, never from a project file', async (t) => {
   const fx = fixture(t);

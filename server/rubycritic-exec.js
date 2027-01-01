@@ -92,10 +92,10 @@ function linkHistory(dotGit, runRoot) {
 /**
  * RubyCritic and the gems it loads read files from the folder they start in, and some of those are code
  * (`.simplecov`) or reach a shell (`.rubycritic.yml`). So it starts in a private folder that holds only links to
- * the directories to analyze, a link to the git history and a copy of the Reek settings. Paths relative to the
+ * the directories to analyze, a link to the git history and the Reek settings. Paths relative to the
  * project stay the same.
  */
-function prepareRunDir(projectRoot, requested) {
+function prepareRunDir(projectRoot, requested, home) {
   const project = realpathSync(projectRoot);
   const runRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'rubycritic-live-run-')));
   try {
@@ -106,8 +106,12 @@ function prepareRunDir(projectRoot, requested) {
     writeFileSync(path.join(cwd, '.simplecov'), '');
     const gitEnv = dotGit ? linkHistory(dotGit, runRoot) : {};
 
-    const reek = findUp(project, '.reek.yml');
+    // Reek takes the first .reek.yml going up from here, then the one in HOME. The run folder is inside a temporary
+    // folder that other users may write to, so a file here ends the search: the project's, else yours, else empty.
+    const yours = path.join(home, '.reek.yml');
+    const reek = findUp(project, '.reek.yml') || (existsSync(yours) ? yours : null);
     if (reek) copyFileSync(reek, path.join(cwd, '.reek.yml'));
+    else writeFileSync(path.join(cwd, '.reek.yml'), '');
 
     // RubyCritic does not follow links below a target, so "the whole project" becomes its visible entries.
     const targets = requested.flatMap((target) => (target === '.'
@@ -134,7 +138,7 @@ export function spawnRubycritic({ rubyBin, rubycriticBin, targets, reportDir, pr
   const script = resolveScript(rubycriticBin, searchPath);
   const ruby = rubyBin.includes('/') || rubyBin.includes(path.sep) ? path.resolve(rubyBin) : rubyBin;
   const out = path.resolve(reportDir);
-  const run = prepareRunDir(projectRoot, targets);
+  const run = prepareRunDir(projectRoot, targets, env.HOME || os.homedir());
   const childEnv = { ...env, ...run.gitEnv, PATH: searchPath.join(path.delimiter), PWD: run.cwd };
   delete childEnv.RUBYGEMS_GEMDEPS;
 

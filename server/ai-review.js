@@ -127,6 +127,9 @@ export function runOpenCode(prompt, options = {}) {
   const env = { ...process.env };
   if (!process.env.OPENCODE_API_KEY) delete env.OPENCODE_API_KEY;
   env.OPENCODE_PERMISSION = JSON.stringify({ '*': 'deny' });
+  // The empty folder sits in a temporary folder that other users may write to. This stops OpenCode reading
+  // opencode.json, .opencode/ and AGENTS.md from the folders above it.
+  env.OPENCODE_DISABLE_PROJECT_CONFIG = '1';
   const signal = options.signal;
 
   return new Promise((resolve) => {

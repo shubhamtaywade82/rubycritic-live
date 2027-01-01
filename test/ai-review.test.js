@@ -199,5 +199,7 @@ test('runOpenCode never starts OpenCode inside the project, and gives it no tool
   assert.equal(options.env.PWD, options.cwd);
   assert.ok(args.includes('--pure'), 'external plugins are off');
   assert.deepEqual(JSON.parse(options.env.OPENCODE_PERMISSION), { '*': 'deny' });
+  // Without this, OpenCode reads opencode.json and AGENTS.md from the folders above the run folder.
+  assert.equal(options.env.OPENCODE_DISABLE_PROJECT_CONFIG, '1');
   assert.equal(fs.existsSync(options.cwd), false, 'the run folder is removed afterwards');
 });

@@ -26,12 +26,25 @@ until dir == File.dirname(dir)
   end
   dir = File.dirname(dir)
 end
+# Reek takes the first .reek.yml from that folder upwards, and then the one in HOME.
+def reek_settings
+  dir = Dir.pwd
+  loop do
+    file = File.join(dir, '.reek.yml')
+    return File.read(file) if File.file?(file)
+    break if dir == File.dirname(dir)
+
+    dir = File.dirname(dir)
+  end
+  home = File.join(Dir.home, '.reek.yml')
+  File.read(home) if File.file?(home)
+end
 targets = ARGV.take_while { |arg| arg != '-f' }
 out = ARGV[ARGV.index('--path') + 1]
 FileUtils.mkdir_p(out)
 File.write(File.join(out, 'report.json'), JSON.dump(
   files: targets.flat_map { |target| Dir.glob("#{target}/**/*.rb") }.sort,
-  reek: (File.read('.reek.yml') if File.file?('.reek.yml')),
+  reek: reek_settings,
   history: IO.popen(['git', 'log', '--format=%s', '--', *targets], err: File::NULL, &:read).split("\\n"),
   path: ENV['PATH'],
   gemdeps: ENV['RUBYGEMS_GEMDEPS'],
@@ -63,6 +76,19 @@ function fixture(t, { subdirectory = '' } = {}) {
   const bin = write(path.join(tmp, 'gem', 'bin', 'rubycritic'), FAKE_BIN, 0o755);
   const marker = path.join(project, 'PWNED');
   return { tmp, project, bin, marker, env: { ...process.env }, reportDir: path.join(tmp, 'out') };
+}
+
+/** Makes a folder that run folders are created in, as a temporary folder shared with other users would be. */
+function sharedTemp(t, fx) {
+  const shared = path.join(fx.tmp, 'shared');
+  fs.mkdirSync(shared);
+  const previous = process.env.TMPDIR;
+  process.env.TMPDIR = shared;
+  t.after(() => {
+    if (previous === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previous;
+  });
+  return shared;
 }
 
 function run(fx, overrides = {}) {
@@ -134,6 +160,25 @@ test('with no app or lib folder, the whole project is analyzed without its dot f
   assert.deepEqual(result.report.files, ['app/thing.rb']);
   assert.equal(fs.existsSync(fx.marker), false);
 });
+
+const homes = [
+  ['with your own ~/.reek.yml', '# yours\n', '# yours\n'],
+  ['with no ~/.reek.yml', null, ''],
+];
+for (const [name, yours, expected] of homes) {
+  test(`Reek settings above the run folder are ignored, ${name}`, async (t) => {
+    const fx = fixture(t);
+    fx.env.HOME = path.join(fx.tmp, 'home');
+    fs.mkdirSync(fx.env.HOME);
+    if (yours) write(path.join(fx.env.HOME, '.reek.yml'), yours);
+    write(path.join(sharedTemp(t, fx), '.reek.yml'), '# planted\n');
+
+    const result = await run(fx);
+
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.report.reek ?? '', expected);
+  });
+}
 
 test('a bare command name is taken from PATH, never from a project file', async (t) => {
   const fx = fixture(t);

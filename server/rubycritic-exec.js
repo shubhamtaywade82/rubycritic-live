@@ -138,8 +138,10 @@ function prepareRunDir(projectRoot, requested, home) {
     const dotGit = findUp(project, '.git');
     const cwd = path.join(runRoot, dotGit ? path.relative(path.dirname(dotGit), project) : '');
     mkdirSync(cwd, { recursive: true });
-    // SimpleCov runs the first .simplecov it finds going up from here, so an empty one ends the search.
-    writeFileSync(path.join(cwd, '.simplecov'), '');
+    // SimpleCov runs the first .simplecov it finds going up from here, so ours ends the search. It also points
+    // coverage at a folder that does not exist: "coverage" is linked in when the whole project is the target, and
+    // RubyCritic empties the file that a .resultset.json.lock link there points to.
+    writeFileSync(path.join(cwd, '.simplecov'), "SimpleCov.coverage_dir '.no-coverage'\n");
     if (dotGit) borrowHistory(dotGit, runRoot);
 
     // Reek takes the first .reek.yml going up from here, then the one in HOME. The run folder is inside a temporary

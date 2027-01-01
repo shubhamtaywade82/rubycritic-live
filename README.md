@@ -90,14 +90,19 @@ Copy `.env.example` to `.env` and adjust. Loaded automatically when present.
 ## The analyzed project is untrusted
 
 - RubyCritic starts in a private temporary folder that holds links to the target dirs, a
-  link to the git history and a copy of `.reek.yml`. It does not start in the project, where
+  git repository of its own and the Reek settings. It does not start in the project, where
   it would run `.simplecov` as Ruby and put the `.rubycritic.yml` `branch` value into a
-  shell command. Neither file has any effect here, and coverage is not read.
+  shell command. Neither file has any effect here.
+- Coverage is not read, also when the whole project is the target.
+- That git repository borrows the project's history but not its `.git/config`, which can
+  name programs for git to run. In a partial clone git therefore cannot fetch missing
+  files, and churn may show as 0. `git fetch --refetch --no-filter origin` downloads them.
+- Reek uses the project's `.reek.yml` (or one above the project), else `~/.reek.yml`.
 - `rubycritic` is found on `PATH`, skipping relative entries and the project itself. It
   must be a Ruby script, so with a shell shim (rbenv) set `RUBYCRITIC_BIN`.
 - An AI review starts only when you ask for one. `opencode` runs in an empty temporary
-  folder with `--pure` and no tools, so it sees only the excerpts in the prompt.
-  Checked with OpenCode 1.19.6.
+  folder with `--pure`, no tools and project config turned off, so a file above that folder
+  does not reach it. Your own global OpenCode settings still apply. Checked with OpenCode 1.19.6.
 
 ## Tests
 

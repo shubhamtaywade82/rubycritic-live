@@ -13,6 +13,13 @@ const FAKE_BIN = `#!/usr/bin/env ruby
 require 'json'
 require 'fileutils'
 require 'yaml'
+# SimpleCov reads coverage from this folder, "coverage" unless .simplecov names another.
+module SimpleCov
+  def self.coverage_dir(dir = nil)
+    @coverage_dir = dir if dir
+    @coverage_dir || 'coverage'
+  end
+end
 config = File.file?('./.rubycritic.yml') ? YAML.load_file('./.rubycritic.yml') : {}
 # RubyCritic interpolates this value into a shell command.
 system("echo checkout #{config['branch']}") if config['branch']
@@ -40,6 +47,9 @@ def reek_settings
   File.read(home) if File.file?(home)
 end
 targets = ARGV.take_while { |arg| arg != '-f' }
+# RubyCritic 5.0.0 opens the lock file for writing, which empties it, when one exists.
+lock = File.join(SimpleCov.coverage_dir, '.resultset.json.lock')
+File.open(lock, 'w+') {} if File.exist?(lock)
 out = ARGV[ARGV.index('--path') + 1]
 FileUtils.mkdir_p(out)
 targets.flat_map { |target| Dir.glob("#{target}/**/*.rb") }.each do |file|
@@ -264,6 +274,18 @@ test('a SHA-256 repository keeps its history', async (t) => {
 
   assert.equal(result.code, 0, result.stderr);
   assert.deepEqual(result.report.history, ['first commit']);
+});
+
+test('a coverage folder in the project cannot make a run empty another file', async (t) => {
+  const fx = fixture(t);
+  const victim = write(path.join(fx.tmp, 'notes.txt'), 'keep me\n');
+  write(path.join(fx.project, 'coverage', '.resultset.json'), '{}');
+  fs.symlinkSync(victim, path.join(fx.project, 'coverage', '.resultset.json.lock'));
+
+  const result = await run(fx, { targets: ['.'] });
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(fs.readFileSync(victim, 'utf8'), 'keep me\n', 'a file outside the project was emptied');
 });
 
 test('a bare command name is taken from PATH, never from a project file', async (t) => {

@@ -221,11 +221,13 @@ test('a shipped .git folder cannot run a program to fetch a missing file version
   git(fx.project, 'config', 'remote.origin.url', 'ssh://example.invalid/x.git');
   git(fx.project, 'config', 'remote.origin.promisor', 'true');
   git(fx.project, 'config', 'core.sshCommand', `touch '${fx.marker}'; false`);
+  const warn = t.mock.method(console, 'warn', () => {});
 
   const result = await run(fx);
 
   assert.equal(result.code, 0, result.stderr);
   assert.equal(fs.existsSync(fx.marker), false, 'a command named by the project was run');
+  assert.match(String(warn.mock.calls[0]?.arguments[0]), /partial clone/i, 'incomplete churn is reported');
 });
 
 // History must still be read from the other ways a repository is laid out.

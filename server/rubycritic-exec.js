@@ -76,23 +76,59 @@ function findUp(dir, name) {
   }
 }
 
-/** Gives the run folder the repository's history, so churn is still measured. Returns extra environment. */
-function linkHistory(dotGit, runRoot) {
-  const link = path.join(runRoot, '.git');
-  if (statSync(dotGit).isDirectory()) {
-    symlinkSync(dotGit, link, 'dir');
-    return {};
+// What git reads to answer questions about history. None of it names a program.
+const HISTORY = ['objects', 'refs', 'packed-refs', 'reftable', 'shallow'];
+
+/** The folder that holds HEAD and the one that holds the history. They differ in a linked worktree. */
+function gitFolders(dotGit) {
+  let gitDir = dotGit;
+  if (!statSync(dotGit).isDirectory()) {
+    // A linked worktree or submodule: `.git` is a file that names the real folder, possibly by a relative path.
+    const named = readFileSync(dotGit, 'utf8').replace(/^gitdir:\s*/, '').trim();
+    gitDir = path.resolve(path.dirname(dotGit), named);
   }
-  // A linked worktree or submodule: `.git` is a file that names the real folder, possibly by a relative path.
-  const gitDir = readFileSync(dotGit, 'utf8').replace(/^gitdir:\s*/, '').trim();
-  writeFileSync(link, `gitdir: ${path.resolve(path.dirname(dotGit), gitDir)}\n`);
-  return { GIT_WORK_TREE: runRoot };
+  const pointer = path.join(gitDir, 'commondir');
+  const commonDir = existsSync(pointer) ? path.resolve(gitDir, readFileSync(pointer, 'utf8').trim()) : gitDir;
+  return { gitDir, commonDir };
+}
+
+/** A config of our own that keeps the only two settings needed to read the history: its hash and ref format. */
+function historyConfig(text) {
+  const extensions = [];
+  if (/^\s*objectformat\s*=\s*sha256\s*$/im.test(text)) extensions.push('\tobjectformat = sha256');
+  if (/^\s*refstorage\s*=\s*reftable\s*$/im.test(text)) extensions.push('\trefstorage = reftable');
+  const core = `[core]\n\trepositoryformatversion = ${extensions.length ? 1 : 0}\n\tbare = false\n`;
+  return extensions.length ? `${core}[extensions]\n${extensions.join('\n')}\n` : core;
+}
+
+/**
+ * Gives the run folder the repository's history, so churn is still measured, but not its `.git/config`. That file
+ * can name programs git runs while reading history (`gpg.program` for a signed commit, `core.sshCommand` to fetch
+ * a file a partial clone lacks), and a folder that arrives with its own `.git` chooses them. So the run folder
+ * gets a repository of its own that borrows the history.
+ */
+function borrowHistory(dotGit, runRoot) {
+  const { gitDir, commonDir } = gitFolders(dotGit);
+  const own = path.join(runRoot, '.git');
+  mkdirSync(own);
+  const head = path.join(gitDir, 'HEAD');
+  if (existsSync(head)) copyFileSync(head, path.join(own, 'HEAD'));
+  for (const name of HISTORY) {
+    const source = path.join(commonDir, name);
+    if (existsSync(source)) symlinkSync(source, path.join(own, name));
+  }
+  const projectConfig = path.join(commonDir, 'config');
+  const text = existsSync(projectConfig) ? readFileSync(projectConfig, 'utf8') : '';
+  if (/^\s*partialclone(filter)?\s*=/im.test(text)) {
+    console.warn('This project is a partial clone. Files git has not downloaded are not fetched, so churn may show as 0.');
+  }
+  writeFileSync(path.join(own, 'config'), historyConfig(text));
 }
 
 /**
  * RubyCritic and the gems it loads read files from the folder they start in, and some of those are code
  * (`.simplecov`) or reach a shell (`.rubycritic.yml`). So it starts in a private folder that holds only links to
- * the directories to analyze, a link to the git history and the Reek settings. Paths relative to the
+ * the directories to analyze, a git repository that borrows the history and the Reek settings. Paths relative to the
  * project stay the same.
  */
 function prepareRunDir(projectRoot, requested, home) {
@@ -104,7 +140,7 @@ function prepareRunDir(projectRoot, requested, home) {
     mkdirSync(cwd, { recursive: true });
     // SimpleCov runs the first .simplecov it finds going up from here, so an empty one ends the search.
     writeFileSync(path.join(cwd, '.simplecov'), '');
-    const gitEnv = dotGit ? linkHistory(dotGit, runRoot) : {};
+    if (dotGit) borrowHistory(dotGit, runRoot);
 
     // Reek takes the first .reek.yml going up from here, then the one in HOME. The run folder is inside a temporary
     // folder that other users may write to, so a file here ends the search: the project's, else yours, else empty.
@@ -125,7 +161,7 @@ function prepareRunDir(projectRoot, requested, home) {
       mkdirSync(path.dirname(link), { recursive: true });
       symlinkSync(path.join(project, target), link);
     }
-    return { runRoot, cwd, targets, gitEnv };
+    return { runRoot, cwd, targets };
   } catch (err) {
     rmSync(runRoot, { recursive: true, force: true });
     throw err;
@@ -139,7 +175,7 @@ export function spawnRubycritic({ rubyBin, rubycriticBin, targets, reportDir, pr
   const ruby = rubyBin.includes('/') || rubyBin.includes(path.sep) ? path.resolve(rubyBin) : rubyBin;
   const out = path.resolve(reportDir);
   const run = prepareRunDir(projectRoot, targets, env.HOME || os.homedir());
-  const childEnv = { ...env, ...run.gitEnv, PATH: searchPath.join(path.delimiter), PWD: run.cwd };
+  const childEnv = { ...env, PATH: searchPath.join(path.delimiter), PWD: run.cwd };
   delete childEnv.RUBYGEMS_GEMDEPS;
 
   // Removes the links only; rm does not follow them into the project.

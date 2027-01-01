@@ -42,6 +42,10 @@ end
 targets = ARGV.take_while { |arg| arg != '-f' }
 out = ARGV[ARGV.index('--path') + 1]
 FileUtils.mkdir_p(out)
+targets.flat_map { |target| Dir.glob("#{target}/**/*.rb") }.each do |file|
+  IO.popen(['git', 'log', '--all', '--date=iso', '--follow', '--format=format:date:%x09%ad', '--name-status', file],
+           err: File::NULL, &:read)
+end
 File.write(File.join(out, 'report.json'), JSON.dump(
   files: targets.flat_map { |target| Dir.glob("#{target}/**/*.rb") }.sort,
   reek: reek_settings,
@@ -64,13 +68,21 @@ function git(cwd, ...args) {
   assert.equal(result.status, 0, result.stderr);
 }
 
-function fixture(t, { subdirectory = '' } = {}) {
+/** Turns the fixture's second commit into a rename with an edit, so that git has to compare file versions. */
+function renameThing(fx) {
+  fs.renameSync(path.join(fx.project, 'app', 'thing.rb'), path.join(fx.project, 'app', 'other.rb'));
+  fs.appendFileSync(path.join(fx.project, 'app', 'other.rb'), '# changed\n');
+  git(fx.project, 'add', '-A');
+  git(fx.project, 'commit', '-qm', 'second commit');
+}
+
+function fixture(t, { subdirectory = '', init = [] } = {}) {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rc-exec-')));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const repo = path.join(tmp, 'repo');
   const project = path.join(repo, subdirectory);
   write(path.join(project, 'app', 'thing.rb'), 'class Thing\nend\n');
-  git(repo, 'init', '-q');
+  git(repo, 'init', '-q', ...init);
   git(repo, 'add', '-A');
   git(repo, 'commit', '-qm', 'first commit');
   const bin = write(path.join(tmp, 'gem', 'bin', 'rubycritic'), FAKE_BIN, 0o755);
@@ -179,6 +191,78 @@ for (const [name, yours, expected] of homes) {
     assert.equal(result.report.reek ?? '', expected);
   });
 }
+
+// A folder that arrives with its own .git (an archive, a shared folder) also brings that repository's settings.
+test('a shipped .git folder cannot run a program to check a signed commit', async (t) => {
+  const fx = fixture(t);
+  renameThing(fx);
+  const raw = spawnSync('git', ['cat-file', 'commit', 'HEAD'], { cwd: fx.project, encoding: 'utf8' }).stdout;
+  const signed = raw.replace(/^(committer .*)$/m, '$1\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n AAAA\n -----END PGP SIGNATURE-----');
+  const head = spawnSync('git', ['hash-object', '-t', 'commit', '-w', '--stdin'], { cwd: fx.project, input: signed, encoding: 'utf8' });
+  git(fx.project, 'update-ref', 'HEAD', head.stdout.trim());
+  const program = write(path.join(fx.project, 'verify'), `#!/bin/sh\ntouch '${fx.marker}'\nexit 1\n`, 0o755);
+  git(fx.project, 'config', 'log.showSignature', 'true');
+  git(fx.project, 'config', 'gpg.program', program);
+
+  const result = await run(fx);
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(fs.existsSync(fx.marker), false, 'a program named by the project was run');
+  assert.deepEqual(result.report.history, ['second commit', 'first commit']);
+});
+
+test('a shipped .git folder cannot run a program to fetch a missing file version', async (t) => {
+  const fx = fixture(t);
+  renameThing(fx);
+  const blob = spawnSync('git', ['rev-parse', 'HEAD~1:app/thing.rb'], { cwd: fx.project, encoding: 'utf8' }).stdout.trim();
+  fs.rmSync(path.join(fx.project, '.git', 'objects', blob.slice(0, 2), blob.slice(2)), { force: true });
+  git(fx.project, 'config', 'core.repositoryformatversion', '1');
+  git(fx.project, 'config', 'extensions.partialClone', 'origin');
+  git(fx.project, 'config', 'remote.origin.url', 'ssh://example.invalid/x.git');
+  git(fx.project, 'config', 'remote.origin.promisor', 'true');
+  git(fx.project, 'config', 'core.sshCommand', `touch '${fx.marker}'; false`);
+
+  const result = await run(fx);
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(fs.existsSync(fx.marker), false, 'a command named by the project was run');
+});
+
+// History must still be read from the other ways a repository is laid out.
+test('a linked worktree keeps its own history', async (t) => {
+  const fx = fixture(t);
+  const linked = path.join(fx.tmp, 'linked');
+  git(fx.project, 'worktree', 'add', '-q', '-b', 'side', linked);
+  write(path.join(linked, 'app', 'thing.rb'), 'class Thing\n  # side\nend\n');
+  git(linked, 'commit', '-qam', 'side commit');
+
+  const result = await run(fx, { projectRoot: linked });
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(result.report.history, ['side commit', 'first commit']);
+});
+
+test('a shallow clone and packed refs keep their history', async (t) => {
+  const fx = fixture(t);
+  renameThing(fx);
+  const clone = path.join(fx.tmp, 'clone');
+  git(fx.tmp, 'clone', '-q', '--depth', '1', `file://${fx.project}`, clone);
+  git(clone, 'pack-refs', '--all');
+
+  const result = await run(fx, { projectRoot: clone });
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(result.report.history, ['second commit']);
+});
+
+test('a SHA-256 repository keeps its history', async (t) => {
+  const fx = fixture(t, { init: ['--object-format=sha256'] });
+
+  const result = await run(fx);
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(result.report.history, ['first commit']);
+});
 
 test('a bare command name is taken from PATH, never from a project file', async (t) => {
   const fx = fixture(t);

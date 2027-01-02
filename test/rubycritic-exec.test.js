@@ -13,6 +13,13 @@ const FAKE_BIN = `#!/usr/bin/env ruby
 require 'json'
 require 'fileutils'
 require 'yaml'
+# SimpleCov reads coverage from this folder, "coverage" unless .simplecov names another.
+module SimpleCov
+  def self.coverage_dir(dir = nil)
+    @coverage_dir = dir if dir
+    @coverage_dir || 'coverage'
+  end
+end
 config = File.file?('./.rubycritic.yml') ? YAML.load_file('./.rubycritic.yml') : {}
 # RubyCritic interpolates this value into a shell command.
 system("echo checkout #{config['branch']}") if config['branch']
@@ -26,12 +33,32 @@ until dir == File.dirname(dir)
   end
   dir = File.dirname(dir)
 end
+# Reek takes the first .reek.yml from that folder upwards, and then the one in HOME.
+def reek_settings
+  dir = Dir.pwd
+  loop do
+    file = File.join(dir, '.reek.yml')
+    return File.read(file) if File.file?(file)
+    break if dir == File.dirname(dir)
+
+    dir = File.dirname(dir)
+  end
+  home = File.join(Dir.home, '.reek.yml')
+  File.read(home) if File.file?(home)
+end
 targets = ARGV.take_while { |arg| arg != '-f' }
+# RubyCritic 5.0.0 opens the lock file for writing, which empties it, when one exists.
+lock = File.join(SimpleCov.coverage_dir, '.resultset.json.lock')
+File.open(lock, 'w+') {} if File.exist?(lock)
 out = ARGV[ARGV.index('--path') + 1]
 FileUtils.mkdir_p(out)
+targets.flat_map { |target| Dir.glob("#{target}/**/*.rb") }.each do |file|
+  IO.popen(['git', 'log', '--all', '--date=iso', '--follow', '--format=format:date:%x09%ad', '--name-status', file],
+           err: File::NULL, &:read)
+end
 File.write(File.join(out, 'report.json'), JSON.dump(
   files: targets.flat_map { |target| Dir.glob("#{target}/**/*.rb") }.sort,
-  reek: (File.read('.reek.yml') if File.file?('.reek.yml')),
+  reek: reek_settings,
   history: IO.popen(['git', 'log', '--format=%s', '--', *targets], err: File::NULL, &:read).split("\\n"),
   path: ENV['PATH'],
   gemdeps: ENV['RUBYGEMS_GEMDEPS'],
@@ -51,18 +78,39 @@ function git(cwd, ...args) {
   assert.equal(result.status, 0, result.stderr);
 }
 
-function fixture(t, { subdirectory = '' } = {}) {
+/** Turns the fixture's second commit into a rename with an edit, so that git has to compare file versions. */
+function renameThing(fx) {
+  fs.renameSync(path.join(fx.project, 'app', 'thing.rb'), path.join(fx.project, 'app', 'other.rb'));
+  fs.appendFileSync(path.join(fx.project, 'app', 'other.rb'), '# changed\n');
+  git(fx.project, 'add', '-A');
+  git(fx.project, 'commit', '-qm', 'second commit');
+}
+
+function fixture(t, { subdirectory = '', init = [] } = {}) {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rc-exec-')));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const repo = path.join(tmp, 'repo');
   const project = path.join(repo, subdirectory);
   write(path.join(project, 'app', 'thing.rb'), 'class Thing\nend\n');
-  git(repo, 'init', '-q');
+  git(repo, 'init', '-q', ...init);
   git(repo, 'add', '-A');
   git(repo, 'commit', '-qm', 'first commit');
   const bin = write(path.join(tmp, 'gem', 'bin', 'rubycritic'), FAKE_BIN, 0o755);
   const marker = path.join(project, 'PWNED');
   return { tmp, project, bin, marker, env: { ...process.env }, reportDir: path.join(tmp, 'out') };
+}
+
+/** Makes a folder that run folders are created in, as a temporary folder shared with other users would be. */
+function sharedTemp(t, fx) {
+  const shared = path.join(fx.tmp, 'shared');
+  fs.mkdirSync(shared);
+  const previous = process.env.TMPDIR;
+  process.env.TMPDIR = shared;
+  t.after(() => {
+    if (previous === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previous;
+  });
+  return shared;
 }
 
 function run(fx, overrides = {}) {
@@ -133,6 +181,111 @@ test('with no app or lib folder, the whole project is analyzed without its dot f
   assert.equal(result.code, 0, result.stderr);
   assert.deepEqual(result.report.files, ['app/thing.rb']);
   assert.equal(fs.existsSync(fx.marker), false);
+});
+
+const homes = [
+  ['with your own ~/.reek.yml', '# yours\n', '# yours\n'],
+  ['with no ~/.reek.yml', null, ''],
+];
+for (const [name, yours, expected] of homes) {
+  test(`Reek settings above the run folder are ignored, ${name}`, async (t) => {
+    const fx = fixture(t);
+    fx.env.HOME = path.join(fx.tmp, 'home');
+    fs.mkdirSync(fx.env.HOME);
+    if (yours) write(path.join(fx.env.HOME, '.reek.yml'), yours);
+    write(path.join(sharedTemp(t, fx), '.reek.yml'), '# planted\n');
+
+    const result = await run(fx);
+
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.report.reek ?? '', expected);
+  });
+}
+
+// A folder that arrives with its own .git (an archive, a shared folder) also brings that repository's settings.
+test('a shipped .git folder cannot run a program to check a signed commit', async (t) => {
+  const fx = fixture(t);
+  renameThing(fx);
+  const raw = spawnSync('git', ['cat-file', 'commit', 'HEAD'], { cwd: fx.project, encoding: 'utf8' }).stdout;
+  const signed = raw.replace(/^(committer .*)$/m, '$1\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n AAAA\n -----END PGP SIGNATURE-----');
+  const head = spawnSync('git', ['hash-object', '-t', 'commit', '-w', '--stdin'], { cwd: fx.project, input: signed, encoding: 'utf8' });
+  git(fx.project, 'update-ref', 'HEAD', head.stdout.trim());
+  const program = write(path.join(fx.project, 'verify'), `#!/bin/sh\ntouch '${fx.marker}'\nexit 1\n`, 0o755);
+  git(fx.project, 'config', 'log.showSignature', 'true');
+  git(fx.project, 'config', 'gpg.program', program);
+
+  const result = await run(fx);
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(fs.existsSync(fx.marker), false, 'a program named by the project was run');
+  assert.deepEqual(result.report.history, ['second commit', 'first commit']);
+});
+
+test('a shipped .git folder cannot run a program to fetch a missing file version', async (t) => {
+  const fx = fixture(t);
+  renameThing(fx);
+  const blob = spawnSync('git', ['rev-parse', 'HEAD~1:app/thing.rb'], { cwd: fx.project, encoding: 'utf8' }).stdout.trim();
+  fs.rmSync(path.join(fx.project, '.git', 'objects', blob.slice(0, 2), blob.slice(2)), { force: true });
+  git(fx.project, 'config', 'core.repositoryformatversion', '1');
+  git(fx.project, 'config', 'extensions.partialClone', 'origin');
+  git(fx.project, 'config', 'remote.origin.url', 'ssh://example.invalid/x.git');
+  git(fx.project, 'config', 'remote.origin.promisor', 'true');
+  git(fx.project, 'config', 'core.sshCommand', `touch '${fx.marker}'; false`);
+  const warn = t.mock.method(console, 'warn', () => {});
+
+  const result = await run(fx);
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(fs.existsSync(fx.marker), false, 'a command named by the project was run');
+  assert.match(String(warn.mock.calls[0]?.arguments[0]), /partial clone/i, 'incomplete churn is reported');
+});
+
+// History must still be read from the other ways a repository is laid out.
+test('a linked worktree keeps its own history', async (t) => {
+  const fx = fixture(t);
+  const linked = path.join(fx.tmp, 'linked');
+  git(fx.project, 'worktree', 'add', '-q', '-b', 'side', linked);
+  write(path.join(linked, 'app', 'thing.rb'), 'class Thing\n  # side\nend\n');
+  git(linked, 'commit', '-qam', 'side commit');
+
+  const result = await run(fx, { projectRoot: linked });
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(result.report.history, ['side commit', 'first commit']);
+});
+
+test('a shallow clone and packed refs keep their history', async (t) => {
+  const fx = fixture(t);
+  renameThing(fx);
+  const clone = path.join(fx.tmp, 'clone');
+  git(fx.tmp, 'clone', '-q', '--depth', '1', `file://${fx.project}`, clone);
+  git(clone, 'pack-refs', '--all');
+
+  const result = await run(fx, { projectRoot: clone });
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(result.report.history, ['second commit']);
+});
+
+test('a SHA-256 repository keeps its history', async (t) => {
+  const fx = fixture(t, { init: ['--object-format=sha256'] });
+
+  const result = await run(fx);
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(result.report.history, ['first commit']);
+});
+
+test('a coverage folder in the project cannot make a run empty another file', async (t) => {
+  const fx = fixture(t);
+  const victim = write(path.join(fx.tmp, 'notes.txt'), 'keep me\n');
+  write(path.join(fx.project, 'coverage', '.resultset.json'), '{}');
+  fs.symlinkSync(victim, path.join(fx.project, 'coverage', '.resultset.json.lock'));
+
+  const result = await run(fx, { targets: ['.'] });
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(fs.readFileSync(victim, 'utf8'), 'keep me\n', 'a file outside the project was emptied');
 });
 
 test('a bare command name is taken from PATH, never from a project file', async (t) => {
